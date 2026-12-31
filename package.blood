@@ -1,0 +1,14 @@
+/// Pure Blood zero-allocation Microsoft FAT12 / FAT16 / FAT32 + VFAT Long File Names (LFN)
+/// filesystem image codec over `[u8]`: Boot Sector / BPB (Microsoft FATGen103), FAT32 FSInfo,
+/// zero-alloc packed 12-bit / 16-bit / 28-bit FAT table reader & Brent cycle-safe `ClusterChainIter`,
+/// 8.3 & VFAT LFN directory entry iterator (`DirEntryIter`, UTF-16LE + rotated 8-bit checksum +
+/// zero-alloc UTF-8 decoding), case-insensitive path lookup (`find_path`), zero-alloc file reading
+/// (`read_file_into`, `file_chunks`), and canonical in-memory FAT12/16/32 `FatImageBuilder`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "fatfs_image"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

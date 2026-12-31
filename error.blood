@@ -1,0 +1,190 @@
+/// Zero-allocation error taxonomy (`FatError`) and checked binary/arithmetic helpers
+/// shared across BPB/FSInfo parsing (`bpb.blood`), FAT table & cluster chains (`fat.blood`),
+/// directory & VFAT LFN decoding (`dir.blood`), and image formatting (`writer.blood`).
+///
+/// Every error variant is `@derive(Copy, Eq, Show)` so zero-allocation readers and
+/// `@budget(max_heap_allocs: 0)` callers remain completely heap-free on both success
+/// and failure paths.
+namespace fatfs_image
+
+/// All recoverable parsing, validation, traversal, and image-building errors for
+/// FAT12 / FAT16 / FAT32 + VFAT LFN filesystem images.
+@derive(Copy, Eq, Show)
+pub enum FatError {
+    /// Image buffer ended before the required byte span was available.
+    Truncated { pub offset: u64, pub needed: u64, pub available: u64 }
+    /// Checked unsigned arithmetic overflowed `u64` or format bounds.
+    IntegerOverflow
+
+    // -- BPB / Boot Sector & FSInfo errors --
+
+    /// Boot sector trailing signature at bytes `510..512` was not `0x55, 0xAA`.
+    InvalidBootSignature { pub found: u16 }
+    /// `BPB_BytsPerSec` was not one of `512`, `1024`, `2048`, or `4096`.
+    InvalidBytesPerSector { pub found: u16 }
+    /// `BPB_SecPerClus` was not a power of two in `1..=128`.
+    InvalidSectorsPerCluster { pub found: u8 }
+    /// `BPB_RsvdSecCnt` was zero.
+    InvalidReservedSectors { pub found: u16 }
+    /// `BPB_NumFATs` was zero or active FAT index exceeded `num_fats`.
+    InvalidNumFats { pub found: u8 }
+    /// `BPB_RootEntCnt` violated FAT12/16 (`> 0`) or FAT32 (`== 0`) requirements.
+    InvalidRootEntries { pub found: u16 }
+    /// `BPB_TotSec16` and `BPB_TotSec32` were both zero, both non-zero, or invalid for FAT32.
+    InvalidTotalSectors
+    /// `BPB_FATSz16` / `BPB_FATSz32` was zero or incompatible with the volume geometry.
+    InvalidFatSize
+    /// FAT32 `BPB_FSVer` was non-zero.
+    UnsupportedFsVersion { pub version: u16 }
+    /// `total_sectors <= first_data_sector` leaving no usable data clusters.
+    InvalidDataRegion
+    /// FATGen103 cluster-count classification conflicted with `BPB_FATSz16 == 0`.
+    FatTypeMismatch
+    /// FAT32 cluster count exceeded `0x0FFF_FFF4` (28-bit FAT limit).
+    TooManyClusters { pub count: u32 }
+    /// FAT32 `BPB_FSInfo` sector lay outside the reserved region (`0` or `>= reserved_sectors`).
+    InvalidFsInfoSector { pub sector: u16 }
+    /// FAT32 `BPB_BkBootSec` lay outside the reserved region (`>= reserved_sectors`).
+    InvalidBackupBootSector { pub sector: u16 }
+    /// FAT32 FSInfo lead (`0x41615252`), struc (`0x61417272`), or trail (`0xAA550000`) signature failed.
+    InvalidFsInfoSignature { pub found: u32 }
+    /// FAT32 `BPB_RootClus` was `< 2` or exceeded the volume's maximum cluster number.
+    InvalidRootCluster { pub cluster: u32 }
+
+    // -- FAT table & cluster chain errors --
+
+    /// Cluster number was `< 2` or exceeded `total_clusters + 1`.
+    ClusterOutOfBounds { pub cluster: u32, pub max_cluster: u32 }
+    /// FAT cluster chain looped back onto an already-visited cluster (anti-DoS guard).
+    FatCycleDetected { pub cluster: u32 }
+    /// FAT cluster chain encountered a bad-cluster sentinel (`0xFF7`/`0xFFF7`/`0x0FFFFFF7`).
+    BadCluster { pub cluster: u32 }
+    /// FAT cluster chain encountered an unallocated free cluster (`0`).
+    FreeClusterInChain { pub cluster: u32 }
+    /// Cluster chain ended before delivering all bytes declared by `file_size`.
+    UnexpectedEndOfChain { pub expected_bytes: u64, pub actual_bytes: u64 }
+
+    // -- Directory, path, and caller-buffer errors --
+
+    /// Caller-supplied scratch or destination buffer was too small.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Requested path or directory entry did not exist.
+    NotFound
+    /// Expected a directory while traversing a path or calling `open_dir`.
+    NotADirectory
+    /// Expected a regular file while calling `read_file_into` / `file_chunks`.
+    IsADirectory
+
+    // -- Image builder errors --
+
+    /// Filename was empty, exceeded 255 UTF-16 code units, or contained disallowed FAT characters.
+    InvalidName
+    /// Target path already exists inside the directory being built.
+    AlreadyExists
+    /// Volume ran out of free data clusters while writing files or subdirectories.
+    NoSpaceLeft
+    /// Fixed FAT12/FAT16 root directory ran out of 32-byte directory slots.
+    RootDirectoryFull
+    /// Invalid `FatBuilderConfig` geometry or incompatible `fat_type` / `total_sectors`.
+    InvalidConfig
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic, Bit & Slice Utilities
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { FatError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { FatError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+@inline(always)
+pub fn div_ceil_u32(n: u32, d: u32) -> u32 {
+    if n == 0u32 {
+        return 0u32
+    }
+    ((n - 1u32) / d) + 1u32
+}
+
+@inline(always)
+pub fn div_ceil_u64(n: u64, d: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    ((n - 1u64) / d) + 1u64
+}
+
+@inline(always)
+pub fn is_power_of_two_u16(v: u16) -> bool {
+    v != 0u16 && (v & (v - 1u16)) == 0u16
+}
+
+@inline(always)
+pub fn is_power_of_two_u8(v: u8) -> bool {
+    v != 0u8 && (v & (v - 1u8)) == 0u8
+}
+
+/// Verify that `[offset .. offset + needed]` lies within `data_len`.
+@inline(always)
+pub fn check_span(data_len: u64, offset: u64, needed: u64) -> u64 fails { FatError } {
+    let end: u64 = checked_add_u64(offset, needed)?
+    if end > data_len {
+        let avail: u64 = if offset < data_len { data_len - offset } else { 0u64 }
+        fail .Truncated { offset, needed, available: avail }
+    }
+    end
+}
+
+/// Zero-allocation byte slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// ASCII uppercase conversion (`'a'..'z' -> 'A'..'Z'`).
+@inline(always)
+pub fn ascii_upper(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+/// ASCII lowercase conversion (`'A'..'Z' -> 'a'..'z'`).
+@inline(always)
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Copy `src` bytes into `dst[dst_off .. dst_off + src.len()]`.
+@inline(always)
+pub fn copy_into_slice(mut dst: [u8], dst_off: u64, src: [u8]) {
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        dst[dst_off + i] = src[i]
+        i += 1u64
+    }
+}

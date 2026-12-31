@@ -1,0 +1,362 @@
+/// Zero-allocation FAT12 / FAT16 / FAT32 volume view (`FatVolumeView`), FAT table reader
+/// (12-bit packed across sector boundaries, 16-bit LE, 28-bit masked LE), Brent cycle-safe
+/// `ClusterChainIter`, and zero-copy `FileChunkIter`.
+namespace fatfs_image
+
+/// Decoded FAT table entry for a data cluster (`>= 2`).
+@derive(Copy, Eq, Show)
+pub enum FatEntry {
+    /// Unallocated free cluster (`0`).
+    Free
+    /// Next data cluster in the allocation chain.
+    Next { pub cluster: u32 }
+    /// Bad cluster sentinel (`0xFF7` / `0xFFF7` / `0x0FFFFFF7`).
+    Bad
+    /// End-of-chain sentinel (`>= 0xFF8` / `>= 0xFFF8` / `>= 0x0FFFFFF8`).
+    EndOfChain
+    /// Reserved cluster value (`1`).
+    Reserved { pub raw: u32 }
+}
+
+/// Zero-allocation borrowed view of a validated FAT12 / FAT16 / FAT32 filesystem image.
+///
+/// `FatVolumeView.parse` eagerly validates the Boot Sector / BPB, active FAT table span,
+/// FAT12/FAT16 fixed root directory span, and (for FAT32) the FSInfo sector. All subsequent
+/// FAT lookups, cluster chain walks, directory iterations, LFN decoding, and file reads
+/// perform **0 heap allocations**.
+@derive(Copy)
+pub struct FatVolumeView {
+    priv image: [u8]
+    pub bpb: Bpb
+    pub fat_type: FatType
+    pub fsinfo: Option<FsInfo>
+    pub first_fat_offset: u64
+    pub fat_byte_len: u64
+    pub root_dir_offset: u64
+    pub root_dir_byte_len: u64
+    pub first_data_offset: u64
+    pub cluster_size: u64
+    pub total_clusters: u32
+    pub max_cluster: u32
+}
+
+/// Parse and validate a FAT12 / FAT16 / FAT32 image buffer with zero heap allocations.
+pub fn FatVolumeView.parse(image: [u8]) -> FatVolumeView from { image } fails { FatError } {
+    let bpb: Bpb = Bpb.parse(image)?
+    let fat_type: FatType = bpb.fat_type()
+    let bps: u64 = bpb.bytes_per_sector.to_u64()
+
+    let first_fat_offset: u64 = bpb.sector_offset(bpb.active_fat_first_sector())?
+    let fat_byte_len: u64 = checked_mul_u64(bpb.fat_size().to_u64(), bps)?
+    let _ = check_span(image.len(), first_fat_offset, fat_byte_len)?
+
+    let root_dir_offset: u64 = bpb.sector_offset(bpb.first_root_dir_sector())?
+    let root_dir_byte_len: u64 = checked_mul_u64(bpb.root_dir_sectors().to_u64(), bps)?
+    if root_dir_byte_len > 0u64 {
+        let _ = check_span(image.len(), root_dir_offset, root_dir_byte_len)?
+    }
+
+    let first_data_offset: u64 = bpb.sector_offset(bpb.first_data_sector())?
+    let cluster_size: u64 = bpb.cluster_size().to_u64()
+    let total_clusters: u32 = bpb.count_of_clusters()
+    let max_cluster: u32 = total_clusters + RESERVED_FAT_ENTRIES - 1u32
+
+    let fsinfo: Option<FsInfo> = if fat_type == .Fat32 {
+        let fsi_off: u64 = bpb.sector_offset(bpb.fsinfo_sector.to_u64())?
+        let fsi_end: u64 = check_span(image.len(), fsi_off, BOOT_SECTOR_LEN)?
+        let parsed: FsInfo = FsInfo.parse(image[fsi_off..fsi_end])?
+        .Some(parsed.sanitized(total_clusters, bpb.dirty_flag()))
+    } else {
+        .None
+    }
+
+    FatVolumeView {
+        image,
+        bpb,
+        fat_type,
+        fsinfo,
+        first_fat_offset,
+        fat_byte_len,
+        root_dir_offset,
+        root_dir_byte_len,
+        first_data_offset,
+        cluster_size,
+        total_clusters,
+        max_cluster,
+    }
+}
+
+/// Underlying raw image slice.
+@inline(always)
+pub fn FatVolumeView.image_bytes(v: FatVolumeView) -> [u8] from { v } {
+    v.image
+}
+
+/// Read the raw FAT entry for `cluster` (`0..=max_cluster`, unmasked for FAT32) with zero allocations.
+///
+/// Correctly handles FAT12 12-bit packed entries straddling sector boundaries (`off = c + c/2`).
+@inline(always)
+pub fn FatVolumeView.read_fat_raw(v: FatVolumeView, cluster: u32) -> u32 fails { FatError } {
+    if cluster > v.max_cluster {
+        fail .ClusterOutOfBounds { cluster, max_cluster: v.max_cluster }
+    }
+    match v.fat_type {
+        .Fat12 => {
+            let c64: u64 = cluster.to_u64()
+            let rel: u64 = c64 + (c64 >> 1u64)
+            let _ = check_span(v.fat_byte_len, rel, 2u64)?
+            let packed: u16 = std.bytes.load_u16_le(v.image, v.first_fat_offset + rel)
+            if (cluster & 1u32) == 0u32 {
+                (packed & 0x0FFFu16).to_u32()
+            } else {
+                (packed >> 4u16).to_u32()
+            }
+        },
+        .Fat16 => {
+            let rel: u64 = cluster.to_u64() * 2u64
+            let _ = check_span(v.fat_byte_len, rel, 2u64)?
+            std.bytes.load_u16_le(v.image, v.first_fat_offset + rel).to_u32()
+        },
+        .Fat32 => {
+            let rel: u64 = cluster.to_u64() * 4u64
+            let _ = check_span(v.fat_byte_len, rel, 4u64)?
+            std.bytes.load_u32_le(v.image, v.first_fat_offset + rel)
+        },
+    }
+}
+
+/// Read and classify the FAT entry for data cluster `cluster` (`2..=max_cluster`).
+@inline(always)
+pub fn FatVolumeView.read_fat_entry(v: FatVolumeView, cluster: u32) -> FatEntry fails { FatError } {
+    if cluster < RESERVED_FAT_ENTRIES || cluster > v.max_cluster {
+        fail .ClusterOutOfBounds { cluster, max_cluster: v.max_cluster }
+    }
+    let raw: u32 = v.read_fat_raw(cluster)?
+    match v.fat_type {
+        .Fat12 => {
+            if raw == 0u32 {
+                .Free
+            } else if raw == 1u32 {
+                .Reserved { raw }
+            } else if raw == 0xFF7u32 {
+                .Bad
+            } else if raw >= 0xFF8u32 {
+                .EndOfChain
+            } else {
+                .Next { cluster: raw }
+            }
+        },
+        .Fat16 => {
+            if raw == 0u32 {
+                .Free
+            } else if raw == 1u32 {
+                .Reserved { raw }
+            } else if raw == 0xFFF7u32 {
+                .Bad
+            } else if raw >= 0xFFF8u32 {
+                .EndOfChain
+            } else {
+                .Next { cluster: raw }
+            }
+        },
+        .Fat32 => {
+            let val: u32 = raw & 0x0FFF_FFFFu32
+            if val == 0u32 {
+                .Free
+            } else if val == 1u32 {
+                .Reserved { raw: val }
+            } else if val == 0x0FFF_FFF7u32 {
+                .Bad
+            } else if val >= 0x0FFF_FFF8u32 {
+                .EndOfChain
+            } else {
+                .Next { cluster: val }
+            }
+        },
+    }
+}
+
+/// Compute the byte offset of data cluster `cluster` (`2..=max_cluster`) and verify its full
+/// `cluster_size` span lies within the image buffer.
+@inline(always)
+pub fn FatVolumeView.cluster_offset(v: FatVolumeView, cluster: u32) -> u64 fails { FatError } {
+    if cluster < RESERVED_FAT_ENTRIES || cluster > v.max_cluster {
+        fail .ClusterOutOfBounds { cluster, max_cluster: v.max_cluster }
+    }
+    let idx: u64 = (cluster - RESERVED_FAT_ENTRIES).to_u64()
+    let rel: u64 = checked_mul_u64(idx, v.cluster_size)?
+    let off: u64 = checked_add_u64(v.first_data_offset, rel)?
+    let _ = check_span(v.image.len(), off, v.cluster_size)?
+    off
+}
+
+/// Zero-copy slice of the entire data cluster `cluster` (`cluster_size` bytes).
+@inline(always)
+pub fn FatVolumeView.cluster_slice(v: FatVolumeView, cluster: u32) -> [u8] from { v } fails { FatError } {
+    let off: u64 = v.cluster_offset(cluster)?
+    v.image[off..off + v.cluster_size]
+}
+
+/// Return volume status flags `(dirty, io_error)` combining BPB `reserved_1` and FAT entry `1`
+/// (FAT16 bits 15/14, FAT32 bits 27/26; FAT12 uses BPB only).
+pub fn FatVolumeView.status_flags(v: FatVolumeView) -> (bool, bool) fails { FatError } {
+    let bpb_dirty: bool = v.bpb.dirty_flag()
+    let bpb_io: bool = v.bpb.io_error_flag()
+    match v.fat_type {
+        .Fat12 => (bpb_dirty, bpb_io),
+        .Fat16 => {
+            let w: u32 = v.read_fat_raw(1u32)?
+            let fat_dirty: bool = (w & 0x8000u32) == 0u32
+            let fat_io: bool = (w & 0x4000u32) == 0u32
+            (bpb_dirty || fat_dirty, bpb_io || fat_io)
+        },
+        .Fat32 => {
+            let w: u32 = v.read_fat_raw(1u32)?
+            let fat_dirty: bool = (w & 0x0800_0000u32) == 0u32
+            let fat_io: bool = (w & 0x0400_0000u32) == 0u32
+            (bpb_dirty || fat_dirty, bpb_io || fat_io)
+        },
+    }
+}
+
+/// Count free data clusters across `2..=max_cluster` directly from the active FAT (zero allocations).
+pub fn FatVolumeView.count_free_clusters(v: FatVolumeView) -> u32 fails { FatError } {
+    let free: u32 = 0u32
+    let c: u32 = RESERVED_FAT_ENTRIES
+    while c <= v.max_cluster {
+        let e: FatEntry = v.read_fat_entry(c)?
+        if e == .Free {
+            free += 1u32
+        }
+        c += 1u32
+    }
+    free
+}
+
+// ---------------------------------------------------------------------------
+// ClusterChainIter — Zero-Alloc Brent Cycle-Safe FAT Chain Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` iterator over a FAT cluster chain with Brent cycle detection
+/// and hard `total_clusters` step bounding against malformed or cyclic FAT tables.
+@derive(Copy)
+pub struct ClusterChainIter {
+    priv vol: FatVolumeView
+    priv current: Option<u32>
+    priv tortoise: u32
+    priv power: u32
+    priv lam: u32
+    priv steps: u32
+}
+
+/// Open a cycle-safe cluster chain starting at `first_cluster` (`2..=max_cluster`).
+pub fn FatVolumeView.cluster_chain(
+    v: FatVolumeView,
+    first_cluster: u32,
+) -> ClusterChainIter from { v } fails { FatError } {
+    if first_cluster < RESERVED_FAT_ENTRIES || first_cluster > v.max_cluster {
+        fail .ClusterOutOfBounds { cluster: first_cluster, max_cluster: v.max_cluster }
+    }
+    ClusterChainIter {
+        vol: v,
+        current: .Some(first_cluster),
+        tortoise: first_cluster,
+        power: 1u32,
+        lam: 0u32,
+        steps: 0u32,
+    }
+}
+
+/// Construct an already-exhausted `ClusterChainIter` (internal helper for empty files / fixed roots).
+@inline(always)
+priv fn empty_cluster_chain(v: FatVolumeView) -> ClusterChainIter from { v } {
+    ClusterChainIter {
+        vol: v,
+        current: .None,
+        tortoise: 0u32,
+        power: 1u32,
+        lam: 0u32,
+        steps: 0u32,
+    }
+}
+
+/// Advance the chain and return the next data cluster number, or `.None` at EOC.
+///
+/// Fails with `FatError.FatCycleDetected`, `BadCluster`, `FreeClusterInChain`, or
+/// `ClusterOutOfBounds` on corrupt FAT chains.
+pub fn ClusterChainIter.next(mut it: ClusterChainIter) -> Option<u32> fails { FatError } {
+    let .Some(cur) = it.current else {
+        return .None
+    }
+    if it.steps >= it.vol.total_clusters {
+        fail .FatCycleDetected { cluster: cur }
+    }
+    let entry: FatEntry = it.vol.read_fat_entry(cur)?
+    match entry {
+        .EndOfChain => {
+            it.current = .None
+        },
+        .Next { cluster: nxt } => {
+            if nxt < RESERVED_FAT_ENTRIES || nxt > it.vol.max_cluster {
+                fail .ClusterOutOfBounds { cluster: nxt, max_cluster: it.vol.max_cluster }
+            }
+            if nxt == it.tortoise {
+                fail .FatCycleDetected { cluster: nxt }
+            }
+            if it.lam == it.power {
+                it.tortoise = cur
+                if it.power < 0x8000_0000u32 {
+                    it.power = it.power << 1u32
+                }
+                it.lam = 0u32
+            }
+            it.lam += 1u32
+            it.current = .Some(nxt)
+        },
+        .Bad => fail .BadCluster { cluster: cur },
+        .Free => fail .FreeClusterInChain { cluster: cur },
+        .Reserved { raw } => fail .ClusterOutOfBounds { cluster: raw, max_cluster: it.vol.max_cluster },
+    }
+    it.steps += 1u32
+    .Some(cur)
+}
+
+// ---------------------------------------------------------------------------
+// FileChunkIter — Zero-Copy Streaming File Reader over Cluster Chains
+// ---------------------------------------------------------------------------
+
+/// Zero-copy, zero-allocation `@derive(Copy)` chunk iterator yielding contiguous `[u8]` cluster
+/// slices of a file's payload truncated cleanly to `file_size`.
+@derive(Copy)
+pub struct FileChunkIter {
+    priv vol: FatVolumeView
+    priv chain: ClusterChainIter
+    priv has_chain: bool
+    priv remaining: u64
+    priv total_expected: u64
+    priv delivered: u64
+}
+
+/// Yield the next contiguous slice of file payload, or `.None` once all `file_size` bytes are delivered.
+pub fn FileChunkIter.next(mut it: FileChunkIter) -> Option<[u8]> from { it } fails { FatError } {
+    if it.remaining == 0u64 {
+        return .None
+    }
+    if !it.has_chain {
+        fail .UnexpectedEndOfChain {
+            expected_bytes: it.total_expected,
+            actual_bytes: it.delivered,
+        }
+    }
+    let .Some(cluster) = it.chain.next()? else {
+        fail .UnexpectedEndOfChain {
+            expected_bytes: it.total_expected,
+            actual_bytes: it.delivered,
+        }
+    }
+    let cslice: [u8] = it.vol.cluster_slice(cluster)?
+    let take: u64 = if it.remaining < cslice.len() { it.remaining } else { cslice.len() }
+    it.remaining -= take
+    it.delivered += take
+    .Some(cslice[0u64..take])
+}

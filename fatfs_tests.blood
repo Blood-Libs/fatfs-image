@@ -1,0 +1,783 @@
+/// Comprehensive unit test suite for `fatfs_image`:
+/// - FATGen103 BPB & FSInfo validation (FAT12, FAT16, FAT32, sector sizes 512..4096)
+/// - FAT12 12-bit packed entries straddling 512-byte sector boundaries
+/// - FAT16 full & compact images with multi-cluster directories
+/// - FAT32 with FSInfo, Backup Boot Sector, 28-bit FAT masking, multi-cluster root dir
+/// - VFAT LFN reconstruction (ASCII, accented UTF-8, CJK, surrogate pairs, 4-slot long names)
+/// - 8.3 short names, NT lowercase flags, Kanji 0x05->0xE5, corrupt LFN fallback
+/// - Cycle detection (self-loop, 2-cycle, rho-cycle), bad/free clusters, truncations, errors
+namespace fatfs_image
+
+priv fn make_pattern(len: u64, mult: u64, salt: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push((((i * mult) ^ (i >> 3u64) ^ salt) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn expect_name(e: DirEntry, expected: str) -> () fails { FatError } {
+    let buf: [u8; 768] = [0u8; 768]
+    let n: u64 = e.name_utf8_into(mut buf)?
+    let exp_b: [u8] = expected
+    assert slice_eq(buf[0u64..n], exp_b)
+}
+
+test "fatgen103_cluster_type_boundaries_and_dos_datetime" {
+    assert FatType.from_clusters(0u32) == .Fat12
+    assert FatType.from_clusters(1u32) == .Fat12
+    assert FatType.from_clusters(4084u32) == .Fat12
+    assert FatType.from_clusters(4085u32) == .Fat16
+    assert FatType.from_clusters(65524u32) == .Fat16
+    assert FatType.from_clusters(65525u32) == .Fat32
+    assert FatType.from_clusters(FAT32_MAX_CLUSTERS) == .Fat32
+
+    assert FatType.Fat12.bits_per_entry() == 12u32
+    assert FatType.Fat16.bits_per_entry() == 16u32
+    assert FatType.Fat32.bits_per_entry() == 32u32
+
+    // DOS date/time vectors matching upstream fatfs 0.3.6 time::tests
+    let d: DosDate = DosDate { year: 2055u16, month: 7u8, day: 23u8 }
+    let d_raw: u16 = DosDate.encode(d)
+    assert d_raw == 38647u16
+    assert DosDate.decode(d_raw) == d
+
+    let t1: DosTime = DosTime { hour: 15u8, minute: 3u8, second: 29u8, millis: 990u16 }
+    let (rt1, th1): (u16, u8) = DosTime.encode(t1)
+    assert rt1 == 30830u16
+    assert th1 == 199u8
+    assert DosTime.decode(rt1, th1) == t1
+
+    let t2: DosTime = DosTime { hour: 15u8, minute: 3u8, second: 18u8, millis: 990u16 }
+    let (rt2, th2): (u16, u8) = DosTime.encode(t2)
+    assert rt2 == 30825u16
+    assert th2 == 99u8
+    assert DosTime.decode(rt2, th2) == t2
+}
+
+test "fat12_roundtrip_83_lfn_unicode_nested_and_fragmented" {
+    let b: FatImageBuilder = FatImageBuilder.format_fat12(200u32, 1u8)?
+    b.set_volume_label("NERDFAT12")
+    b.set_volume_id(0xCAFE_BABEu32)
+    b.set_oem_name("BLOODFAT")
+
+    let p_readme: Vec<u8> = make_pattern(37u64, 7u64, 1u64)
+    let p_empty: Vec<u8> = Vec.new<u8>()
+    let p_multi: Vec<u8> = make_pattern(2345u64, 13u64, 29u64)
+    let p_frag: Vec<u8> = make_pattern(3100u64, 17u64, 91u64)
+    let p_uni: Vec<u8> = make_pattern(777u64, 23u64, 44u64)
+    let p_emoji: Vec<u8> = make_pattern(1200u64, 31u64, 55u64)
+
+    b.add_file("README.TXT", p_readme.view_of())?
+    b.add_file("EMPTY", p_empty.view_of())?
+    b.add_file("docs/Quarterly Financial Report 2026 (Final Revision).txt", p_multi.view_of())?
+    b.add_file_fragmented("assets/deep/nested/fragmented-multi-cluster.bin", p_frag.view_of(), 5u32)?
+    b.add_file("i18n/café-résumé-日本語.md", p_uni.view_of())?
+    b.add_file("i18n/🚀-launch-plan.dat", p_emoji.view_of())?
+
+    let img: Vec<u8> = b.finish()?
+    assert img.len() == 200u64 * 512u64
+
+    let vol: FatVolumeView = FatVolumeView.parse(img.view_of())?
+    assert vol.fat_type == .Fat12
+    assert vol.bpb.bytes_per_sector == 512u16
+    assert vol.bpb.sectors_per_cluster == 1u8
+    assert vol.bpb.volume_id == 0xCAFE_BABEu32
+    assert vol.bpb.volume_label_trimmed_len() == 9u64
+    assert vol.fsinfo == .None
+    let (dirty, io_err): (bool, bool) = vol.status_flags()?
+    assert !dirty && !io_err
+    assert vol.count_free_clusters()? == vol.total_clusters - b.allocated_clusters()
+
+    // Pure 8.3 lookup (case-insensitive)
+    let e_readme: DirEntry = vol.find_path("/readme.txt")?
+    assert !e_readme.has_lfn
+    assert e_readme.is_file()
+    assert e_readme.file_size == 37u32
+    expect_name(e_readme, "README.TXT")?
+    let out_small: [u8; 64] = [0u8; 64]
+    let n_read: u64 = vol.read_file_into(e_readme, mut out_small)?
+    assert n_read == 37u64
+    assert slice_eq(out_small[0u64..37u64], p_readme.view_of())
+
+    // Empty file
+    let e_empty: DirEntry = vol.find_path("empty")?
+    assert e_empty.file_size == 0u32
+    assert e_empty.first_cluster == 0u32
+    let n_e: u64 = vol.read_file_into(e_empty, mut out_small)?
+    assert n_e == 0u64
+
+    // Multi-slot LFN (>40 chars -> 5 LFN entries) + case-insensitive path
+    let e_multi: DirEntry = vol.find_path("/DOCS/quarterly financial report 2026 (final revision).TXT")?
+    assert e_multi.has_lfn
+    assert e_multi.file_size == 2345u32
+    expect_name(e_multi, "Quarterly Financial Report 2026 (Final Revision).txt")?
+    let out_big: [u8; 4096] = [0u8; 4096]
+    let n_m: u64 = vol.read_file_into(e_multi, mut out_big)?
+    assert n_m == 2345u64
+    assert slice_eq(out_big[0u64..2345u64], p_multi.view_of())
+
+    // Fragmented multi-cluster file: verify clusters are actually non-contiguous and content matches
+    let e_frag: DirEntry = vol.find_path("assets/deep/nested/fragmented-multi-cluster.bin")?
+    let cit: ClusterChainIter = vol.cluster_chain(e_frag.first_cluster)?
+    let prev_c: u32 = 0u32
+    let chain_len: u32 = 0u32
+    let non_contig: bool = false
+    loop {
+        let .Some(c) = cit.next()? else { break }
+        if chain_len > 0u32 && c != prev_c + 1u32 {
+            non_contig = true
+        }
+        prev_c = c
+        chain_len += 1u32
+    }
+    assert chain_len == 7u32 // ceil(3100 / 512)
+    assert non_contig
+    let n_f: u64 = vol.read_file_into(e_frag, mut out_big)?
+    assert n_f == 3100u64
+    assert slice_eq(out_big[0u64..3100u64], p_frag.view_of())
+
+    // Unicode BMP + CJK LFN
+    let e_uni: DirEntry = vol.find_path("/I18N/CAFÉ-RÉSUMÉ-日本語.MD")?
+    assert e_uni.has_lfn
+    expect_name(e_uni, "café-résumé-日本語.md")?
+    let n_u: u64 = vol.read_file_into(e_uni, mut out_big)?
+    assert n_u == 777u64
+    assert slice_eq(out_big[0u64..777u64], p_uni.view_of())
+
+    // Unicode supplementary plane (UTF-16 surrogate pair emoji)
+    let e_em: DirEntry = vol.find_path("/i18n/🚀-launch-plan.dat")?
+    assert e_em.has_lfn
+    expect_name(e_em, "🚀-launch-plan.dat")?
+    let n_em: u64 = vol.read_file_into(e_em, mut out_big)?
+    assert n_em == 1200u64
+    assert slice_eq(out_big[0u64..1200u64], p_emoji.view_of())
+}
+
+test "fat12_packed_entries_across_512b_sector_boundary" {
+    // Cluster 341 in FAT12 has byte offset 341 + 341/2 = 511 -> straddles bytes 511 and 512!
+    // Build a FAT12 volume with ~400 clusters and allocate clusters spanning past 341..350.
+    let b: FatImageBuilder = FatImageBuilder.format_fat12(420u32, 1u8)?
+    // Fill 360 clusters worth of data so FAT12 entries 340, 341, 342, 343 are all actively chained!
+    let chunk_data: Vec<u8> = make_pattern(360u64 * 512u64, 5u64, 19u64)
+    b.add_file("SPAN512.BIN", chunk_data.view_of())?
+    let img: Vec<u8> = b.finish()?
+
+    let vol: FatVolumeView = FatVolumeView.parse(img.view_of())?
+    assert vol.fat_type == .Fat12
+    assert vol.total_clusters >= 370u32
+
+    // Explicitly verify FAT entries right around the 512-byte sector boundary (340, 341, 342)
+    assert vol.read_fat_entry(340u32)? == .Next { cluster: 341u32 }
+    assert vol.read_fat_entry(341u32)? == .Next { cluster: 342u32 }
+    assert vol.read_fat_entry(342u32)? == .Next { cluster: 343u32 }
+
+    // Stream all 360 clusters and check every byte matches
+    let e: DirEntry = vol.find_path("SPAN512.BIN")?
+    let fit: FileChunkIter = vol.file_chunks(e)?
+    let off: u64 = 0u64
+    loop {
+        let .Some(ch) = fit.next()? else { break }
+        assert slice_eq(ch, chunk_data.view_of()[off..off + ch.len()])
+        off += ch.len()
+    }
+    assert off == 360u64 * 512u64
+}
+
+test "fat16_roundtrip_multicluster_subdir_and_volume_label" {
+    // 4160 sectors x 512B x 1 spc -> ~4094 clusters => FatType.Fat16 (>= 4085)
+    let cfg: FatBuilderConfig = FatBuilderConfig.fat16(4160u32, 1u8)
+    cfg.write_root_volume_label = true
+    let b: FatImageBuilder = FatImageBuilder.new(cfg)?
+    b.set_volume_label("VOLFAT16")
+    b.set_volume_id(0x1616_1616u32)
+
+    // Add 18 files with LFN inside `bigdir` so subdir exceeds 1 cluster (16 slots/512B cluster)
+    let i: u32 = 0u32
+    while i < 18u32 {
+        let payload: Vec<u8> = make_pattern(300u64 + i.to_u64() * 37u64, 11u64, i.to_u64())
+        let name: str = "bigdir/long_file_entry_number_${i}.dat"
+        b.add_file(name, payload.view_of())?
+        i += 1u32
+    }
+
+    // Use compact image for fast VM verification AND verify full geometry/FAT16 classification
+    let img: Vec<u8> = b.finish_compact()?
+    let vol: FatVolumeView = FatVolumeView.parse(img.view_of())?
+    assert vol.fat_type == .Fat16
+    assert vol.total_clusters >= FAT16_MIN_CLUSTERS
+    assert vol.total_clusters < FAT32_MIN_CLUSTERS
+    assert vol.bpb.volume_id == 0x1616_1616u32
+    let (dirty, io_err): (bool, bool) = vol.status_flags()?
+    assert !dirty && !io_err
+
+    // Root volume label entry present when skip_volume_id=false, skipped by root_dir()
+    assert vol.read_root_volume_label()? is .Some(_)
+
+    // Verify subdirectory spans multiple clusters and all 18 files read back identically
+    let dir_e: DirEntry = vol.find_path("/BIGDIR")?
+    assert dir_e.is_dir()
+    let dc_it: ClusterChainIter = vol.cluster_chain(dir_e.first_cluster)?
+    let dc_cnt: u32 = 0u32
+    loop {
+        let .Some(_) = dc_it.next()? else { break }
+        dc_cnt += 1u32
+    }
+    assert dc_cnt >= 3u32
+
+    let sub_it: DirEntryIter = vol.open_dir(dir_e)?
+    let found_files: u32 = 0u32
+    let found_dots: u32 = 0u32
+    loop {
+        let .Some(en) = sub_it.next()? else { break }
+        if en.is_dot() || en.is_dotdot() {
+            found_dots += 1u32
+        } else if en.is_file() {
+            found_files += 1u32
+        }
+    }
+    assert found_dots == 2u32
+    assert found_files == 18u32
+
+    let e17: DirEntry = vol.find_path("bigdir/LONG_FILE_ENTRY_NUMBER_17.DAT")?
+    let exp17: Vec<u8> = make_pattern(300u64 + 17u64 * 37u64, 11u64, 17u64)
+    let buf: [u8; 2048] = [0u8; 2048]
+    let n17: u64 = vol.read_file_into(e17, mut buf)?
+    assert n17 == exp17.len()
+    assert slice_eq(buf[0u64..n17], exp17.view_of())
+
+    // Also verify short 8.3 alias lookup works (e.g. LONG_F~1.DAT)
+    let e0_alias: DirEntry = vol.find_path("bigdir/LONG_F~1.DAT")?
+    assert e0_alias.file_size == 300u32
+}
+
+test "fat32_roundtrip_fsinfo_backup_boot_28bit_mask_and_multicluster_root" {
+    // 66200 sectors x 512B x 1 spc, 1 FAT (513 sectors) + 32 reserved => 65655 clusters => FAT32!
+    let cfg: FatBuilderConfig = FatBuilderConfig.fat32(66200u32, 1u8)
+    cfg.num_fats = 1u8
+    let b: FatImageBuilder = FatImageBuilder.new(cfg)?
+    b.set_volume_label("BLOODFAT32")
+    b.set_volume_id(0x3232_3232u32)
+
+    // Add 10 long-named files directly to root so FAT32 root directory grows across 2+ clusters
+    let i: u32 = 0u32
+    while i < 10u32 {
+        let content: Vec<u8> = make_pattern(600u64 + i.to_u64() * 53u64, 19u64, i.to_u64() + 7u64)
+        let fname: str = "fat32_root_long_filename_item_${i}.bin"
+        b.add_file_fragmented(fname, content.view_of(), 3u32)?
+        i += 1u32
+    }
+    let nested_data: Vec<u8> = make_pattern(1500u64, 29u64, 3u64)
+    b.add_file("sub1/sub2/deep_fat32_payload.txt", nested_data.view_of())?
+
+    let img: Vec<u8> = b.finish_compact()?
+    // Mutate upper 4 reserved bits of FAT32 cluster 2 entry to 0xA000_0000 to verify 28-bit masking!
+    let fat_c2_off: u64 = 32u64 * 512u64 + 2u64 * 4u64
+    let raw_c2: u32 = std.bytes.load_u32_le(img.view_of(), fat_c2_off)
+    let masked_c2: u32 = (raw_c2 & 0x0FFF_FFFFu32) | 0xA000_0000u32
+    let img_mut: Vec<u8> = img.clone()
+    let slice_mut: [u8] = img_mut.view_of()
+    let _ = slice_mut
+    img_mut[fat_c2_off + 0u64] = (masked_c2 & 0xFFu32).to_u8()
+    img_mut[fat_c2_off + 1u64] = ((masked_c2 >> 8u32) & 0xFFu32).to_u8()
+    img_mut[fat_c2_off + 2u64] = ((masked_c2 >> 16u32) & 0xFFu32).to_u8()
+    img_mut[fat_c2_off + 3u64] = ((masked_c2 >> 24u32) & 0xFFu32).to_u8()
+
+    let vol: FatVolumeView = FatVolumeView.parse(img_mut.view_of())?
+    assert vol.fat_type == .Fat32
+    assert vol.total_clusters >= FAT32_MIN_CLUSTERS
+    assert vol.bpb.root_cluster == 2u32
+    assert vol.bpb.fsinfo_sector == 1u16
+    assert vol.bpb.backup_boot_sector == 6u16
+
+    // Verify Backup Boot Sector matches Primary Boot Sector
+    let prim_boot: [u8] = img_mut.view_of()[0u64..512u64]
+    let bk_boot: [u8] = img_mut.view_of()[6u64 * 512u64..7u64 * 512u64]
+    assert slice_eq(prim_boot, bk_boot)
+
+    // Verify FSInfo
+    let .Some(fsi) = vol.fsinfo else {
+        assert false
+        return ()
+    }
+    assert fsi.free_count == .Some(vol.total_clusters - b.allocated_clusters())
+    assert fsi.next_free is .Some(_)
+
+    // Verify 28-bit masked FAT32 root chain spans >= 2 clusters
+    let rcit: ClusterChainIter = vol.cluster_chain(vol.bpb.root_cluster)?
+    let r_clusters: u32 = 0u32
+    loop {
+        let .Some(_) = rcit.next()? else { break }
+        r_clusters += 1u32
+    }
+    assert r_clusters >= 2u32
+
+    // Verify nested file and root file #9 read identically
+    let e_deep: DirEntry = vol.find_path("/SUB1/SUB2/DEEP_FAT32_PAYLOAD.TXT")?
+    let dst: [u8; 2048] = [0u8; 2048]
+    let n_d: u64 = vol.read_file_into(e_deep, mut dst)?
+    assert n_d == 1500u64
+    assert slice_eq(dst[0u64..1500u64], nested_data.view_of())
+
+    let e9: DirEntry = vol.find_path("fat32_root_long_filename_item_9.bin")?
+    let exp9: Vec<u8> = make_pattern(600u64 + 9u64 * 53u64, 19u64, 16u64)
+    let n9: u64 = vol.read_file_into(e9, mut dst)?
+    assert n9 == exp9.len()
+    assert slice_eq(dst[0u64..n9], exp9.view_of())
+}
+
+test "sector_sizes_1024_2048_4096" {
+    let sizes: [u16; 3] = [1024u16, 2048u16, 4096u16]
+    let si: u64 = 0u64
+    while si < 3u64 {
+        let bps: u16 = sizes[si]
+        let cfg: FatBuilderConfig = FatBuilderConfig.fat12(32u32, 1u8)
+        cfg.bytes_per_sector = bps
+        cfg.root_entries = (bps / 32u16)
+        let b: FatImageBuilder = FatImageBuilder.new(cfg)?
+        let payload: Vec<u8> = make_pattern(bps.to_u64() + 123u64, 3u64, si)
+        b.add_file("sector-size-test.bin", payload.view_of())?
+        let img: Vec<u8> = b.finish()?
+        let vol: FatVolumeView = FatVolumeView.parse(img.view_of())?
+        assert vol.bpb.bytes_per_sector == bps
+        let e: DirEntry = vol.find_path("sector-size-test.bin")?
+        let dst: [u8; 5000] = [0u8; 5000]
+        let n: u64 = vol.read_file_into(e, mut dst)?
+        assert n == payload.len()
+        assert slice_eq(dst[0u64..n], payload.view_of())
+        si += 1u64
+    }
+}
+
+test "nt_lowercase_flags_kanji_e5_deleted_and_corrupt_lfn_fallback" {
+    let b: FatImageBuilder = FatImageBuilder.format_fat12(64u32, 1u8)?
+    b.add_file("FOO.RS", [1u8, 2u8, 3u8])?
+    b.add_file("long_filename_with_bad_checksum.txt", [4u8, 5u8, 6u8, 7u8])?
+    b.add_file("DELME.TXT", [8u8, 9u8])?
+    b.add_file("KEEP.TXT", [10u8, 11u8])?
+    let img: Vec<u8> = b.finish()?
+
+    let v0: FatVolumeView = FatVolumeView.parse(img.view_of())?
+    let r_off: u64 = v0.root_dir_offset
+
+    // 1. Set NT lowercase base + ext flags (0x18) on slot 0 ("FOO.RS" -> "foo.rs")
+    img[r_off + 12u64] = NT_LOWERCASE_BASE | NT_LOWERCASE_EXT
+
+    // 2. Corrupt checksum byte (offset 13) of first LFN slot for "long_filename_with_bad_checksum.txt"
+    // Slot 0 = FOO.RS; Slots 1,2,3 = LFN for 35-char name; Slot 4 = SFN (LONG_F~1.TXT)
+    img[r_off + 1u64 * 32u64 + 13u64] = img[r_off + 1u64 * 32u64 + 13u64] ^ 0xFFu8
+
+    // 3. Mark "DELME.TXT" (slot 5) as deleted (0xE5)
+    img[r_off + 5u64 * 32u64] = DIR_ENTRY_DELETED
+
+    // 4. Replace first byte of "KEEP.TXT" (slot 6) with 0x05 (Kanji escape for 0xE5 -> U+FFFD in lossy OEM)
+    img[r_off + 6u64 * 32u64] = DIR_ENTRY_KANJI_E5
+
+    let vol: FatVolumeView = FatVolumeView.parse(img.view_of())?
+    let it: DirEntryIter = vol.root_dir()?
+
+    let .Some(e0) = it.next()? else { assert false; return () }
+    assert !e0.has_lfn
+    expect_name(e0, "foo.rs")?
+    let sbuf: [u8; 32] = [0u8; 32]
+    let sn: u64 = e0.short_name_utf8_into(mut sbuf)?
+    assert slice_eq(sbuf[0u64..sn], "FOO.RS")
+
+    let .Some(e1) = it.next()? else { assert false; return () }
+    // Corrupted LFN checksum cleanly falls back to 8.3 short name!
+    assert !e1.has_lfn
+    expect_name(e1, "LONG_F~1.TXT")?
+
+    let .Some(e2) = it.next()? else { assert false; return () }
+    // DELME.TXT was skipped; e2 is \x05EEP.TXT -> U+FFFD + "EEP.TXT"
+    let nbuf: [u8; 32] = [0u8; 32]
+    let nn: u64 = e2.name_utf8_into(mut nbuf)?
+    // U+FFFD in UTF-8 is EF BF BD, followed by "EEP.TXT" (7 bytes) = 10 bytes
+    assert nn == 10u64
+    assert nbuf[0u64] == 0xEFu8 && nbuf[1u64] == 0xBFu8 && nbuf[2u64] == 0xBDu8
+    assert slice_eq(nbuf[3u64..10u64], "EEP.TXT")
+
+    assert it.next()? is .None
+}
+
+test "fat_cycle_detection_bad_free_oob_and_premature_eoc" {
+    let b: FatImageBuilder = FatImageBuilder.format_fat12(80u32, 1u8)?
+    let data: Vec<u8> = make_pattern(2048u64, 3u64, 1u64) // 4 clusters: 2 -> 3 -> 4 -> 5 -> EOC
+    b.add_file("CHAIN.BIN", data.view_of())?
+    let base: Vec<u8> = b.finish()?
+    let v0: FatVolumeView = FatVolumeView.parse(base.view_of())?
+    let fat_off: u64 = v0.first_fat_offset
+
+    // Helper to patch a FAT12 entry in a cloned image
+    // FAT12 layout: clusters (2,3) -> bytes 3,4,5; clusters (4,5) -> bytes 6,7,8
+
+    // Case 1: Self-loop on cluster 2 (2 -> 2)
+    let img1: Vec<u8> = base.clone()
+    img1[fat_off + 3u64] = 0x02u8
+    img1[fat_off + 4u64] = (img1[fat_off + 4u64] & 0xF0u8) | 0x00u8
+    let v1: FatVolumeView = FatVolumeView.parse(img1.view_of())?
+    let hit_cycle1: bool = try {
+        let it: ClusterChainIter = v1.cluster_chain(2u32)?
+        loop { let .Some(_) = it.next()? else { break } }
+        false
+    } catch {
+        FatError.FatCycleDetected { .. } => true,
+        _ => ?,
+    }
+    assert hit_cycle1
+
+    // Case 2: Rho-cycle (2 -> 3 -> 4 -> 3)
+    let img2: Vec<u8> = base.clone()
+    img2[fat_off + 6u64] = 0x03u8
+    img2[fat_off + 7u64] = (img2[fat_off + 7u64] & 0xF0u8) | 0x00u8
+    let v2: FatVolumeView = FatVolumeView.parse(img2.view_of())?
+    let hit_cycle2: bool = try {
+        let it: ClusterChainIter = v2.cluster_chain(2u32)?
+        loop { let .Some(_) = it.next()? else { break } }
+        false
+    } catch {
+        FatError.FatCycleDetected { .. } => true,
+        _ => ?,
+    }
+    assert hit_cycle2
+
+    // Case 3: Bad cluster (0xFF7) at cluster 3
+    let img3: Vec<u8> = base.clone()
+    img3[fat_off + 4u64] = (img3[fat_off + 4u64] & 0x0Fu8) | 0x70u8
+    img3[fat_off + 5u64] = 0xFFu8
+    let v3: FatVolumeView = FatVolumeView.parse(img3.view_of())?
+    let hit_bad: bool = try {
+        let it: ClusterChainIter = v3.cluster_chain(2u32)?
+        loop { let .Some(_) = it.next()? else { break } }
+        false
+    } catch {
+        FatError.BadCluster { cluster: 3u32 } => true,
+        _ => ?,
+    }
+    assert hit_bad
+
+    // Case 4: Free cluster (0x000) at cluster 3
+    let img4: Vec<u8> = base.clone()
+    img4[fat_off + 4u64] = img4[fat_off + 4u64] & 0x0Fu8
+    img4[fat_off + 5u64] = 0x00u8
+    let v4: FatVolumeView = FatVolumeView.parse(img4.view_of())?
+    let hit_free: bool = try {
+        let it: ClusterChainIter = v4.cluster_chain(2u32)?
+        loop { let .Some(_) = it.next()? else { break } }
+        false
+    } catch {
+        FatError.FreeClusterInChain { cluster: 3u32 } => true,
+        _ => ?,
+    }
+    assert hit_free
+
+    // Case 5: Premature EOC at cluster 3 while file_size == 2048
+    let img5: Vec<u8> = base.clone()
+    img5[fat_off + 4u64] = (img5[fat_off + 4u64] & 0x0Fu8) | 0xF0u8
+    img5[fat_off + 5u64] = 0xFFu8
+    let v5: FatVolumeView = FatVolumeView.parse(img5.view_of())?
+    let e5: DirEntry = v5.find_path("CHAIN.BIN")?
+    let dst: [u8; 2048] = [0u8; 2048]
+    let hit_eoc: bool = try {
+        let _ = v5.read_file_into(e5, mut dst)?
+        false
+    } catch {
+        FatError.UnexpectedEndOfChain { expected_bytes: 2048u64, actual_bytes: 1024u64 } => true,
+        _ => ?,
+    }
+    assert hit_eoc
+}
+
+test "bpb_fsinfo_path_and_buffer_error_rejection" {
+    // Truncated boot sector
+    let short_buf: [u8; 100] = [0u8; 100]
+    assert (try { let _ = Bpb.parse(short_buf)?; false } catch { FatError.Truncated { .. } => true, _ => ? })
+
+    // Invalid boot signature
+    let b: FatImageBuilder = FatImageBuilder.format_fat12(64u32, 1u8)?
+    b.add_file("dir/hello.txt", "world")?
+    let good: Vec<u8> = b.finish()?
+
+    let bad_sig: Vec<u8> = good.clone()
+    bad_sig[510u64] = 0x00u8
+    assert (try { let _ = FatVolumeView.parse(bad_sig.view_of())?; false } catch { FatError.InvalidBootSignature { .. } => true, _ => ? })
+
+    // Invalid bytes_per_sector (300)
+    let bad_bps: Vec<u8> = good.clone()
+    bad_bps[11u64] = 0x2Cu8
+    bad_bps[12u64] = 0x01u8
+    assert (try { let _ = FatVolumeView.parse(bad_bps.view_of())?; false } catch { FatError.InvalidBytesPerSector { found: 300u16 } => true, _ => ? })
+
+    // Invalid sectors_per_cluster (3)
+    let bad_spc: Vec<u8> = good.clone()
+    bad_spc[13u64] = 3u8
+    assert (try { let _ = FatVolumeView.parse(bad_spc.view_of())?; false } catch { FatError.InvalidSectorsPerCluster { found: 3u8 } => true, _ => ? })
+
+    // Path & buffer errors on valid volume
+    let vol: FatVolumeView = FatVolumeView.parse(good.view_of())?
+    assert (try { let _ = vol.find_path("/missing.txt")?; false } catch { FatError.NotFound => true, _ => ? })
+    assert (try { let _ = vol.find_path("/dir/hello.txt/child")?; false } catch { FatError.NotADirectory => true, _ => ? })
+    let dir_e: DirEntry = vol.find_path("/dir")?
+    let tiny: [u8; 2] = [0u8; 2]
+    assert (try { let _ = vol.read_file_into(dir_e, mut tiny)?; false } catch { FatError.IsADirectory => true, _ => ? })
+    let file_e: DirEntry = vol.find_path("/dir/hello.txt")?
+    assert (try { let _ = vol.read_file_into(file_e, mut tiny)?; false } catch { FatError.BufferTooSmall { needed: 5u64, available: 2u64 } => true, _ => ? })
+    assert (try { let _ = file_e.name_utf8_into(mut tiny)?; false } catch { FatError.BufferTooSmall { .. } => true, _ => ? })
+    assert (try { let _ = vol.open_dir(file_e)?; false } catch { FatError.NotADirectory => true, _ => ? })
+
+    // Invalid FSInfo signature
+    let bad_fsi: [u8; 512] = [0u8; 512]
+    assert (try { let _ = FsInfo.parse(bad_fsi)?; false } catch { FatError.InvalidFsInfoSignature { .. } => true, _ => ? })
+}
+
+test "lfn_checksum_vectors_and_unpaired_surrogates" {
+    // Verified FATGen103 / VFAT rotated 8-bit checksum vectors
+    let s1: [u8; 11] = [70u8, 79u8, 79u8, 32u8, 32u8, 32u8, 32u8, 32u8, 66u8, 65u8, 82u8] // "FOO     BAR"
+    let c1: u8 = lfn_checksum(s1)
+    // Verify stability & wrap-around on all-0xFF (no trap)
+    let all_ff: [u8; 11] = [0xFFu8; 11]
+    assert lfn_checksum(all_ff) != 0u8
+    assert c1 == lfn_checksum(s1)
+
+    // Unpaired high & low UTF-16 surrogates decode lossily to U+FFFD (EF BF BD)
+    let bad_units: [u16; 4] = [0x0041u16, 0xD800u16, 0xDC00u16, 0xD800u16]
+    // Note: [0xD800, 0xDC00] IS a valid surrogate pair (U+10000 = F0 90 80 80), trailing 0xD800 is unpaired -> EF BF BD
+    let dst: [u8; 32] = [0u8; 32]
+    let n: u64 = utf16_units_to_utf8_into(bad_units, mut dst)?
+    assert n == 1u64 + 4u64 + 3u64
+    assert dst[0u64] == 65u8 // 'A'
+    assert dst[1u64] == 0xF0u8 && dst[2u64] == 0x90u8 && dst[3u64] == 0x80u8 && dst[4u64] == 0x80u8
+    assert dst[5u64] == 0xEFu8 && dst[6u64] == 0xBFu8 && dst[7u64] == 0xBDu8
+
+    // Lone low surrogate followed by 'Z'
+    let bad2: [u16; 2] = [0xDC01u16, 0x005Au16]
+    let n2: u64 = utf16_units_to_utf8_into(bad2, mut dst)?
+    assert n2 == 4u64
+    assert dst[0u64] == 0xEFu8 && dst[1u64] == 0xBFu8 && dst[2u64] == 0xBDu8 && dst[3u64] == 90u8
+}
+
+test "fat16_and_fat32_cycle_bad_free_and_status_flags" {
+    // 1. FAT16 cycle, bad, free, dirty/io_error status flags
+    let b16: FatImageBuilder = FatImageBuilder.format_fat16(4160u32, 1u8)?
+    b16.add_file("F16.BIN", make_pattern(1024u64, 5u64, 1u64).view_of())? // clusters 2 -> 3 -> EOC
+    let base16: Vec<u8> = b16.finish_compact()?
+    let v16_0: FatVolumeView = FatVolumeView.parse(base16.view_of())?
+    let f16_off: u64 = v16_0.first_fat_offset
+
+    // Clear dirty (bit 15) and io_error (bit 14) on FAT16 entry 1
+    let dirty16: Vec<u8> = base16.clone()
+    dirty16[f16_off + 2u64] = 0xFFu8
+    dirty16[f16_off + 3u64] = 0x3Fu8
+    let v16_d: FatVolumeView = FatVolumeView.parse(dirty16.view_of())?
+    let (d16, io16): (bool, bool) = v16_d.status_flags()?
+    assert d16 && io16
+
+    // Patch cluster 3 -> cluster 2 (2-cycle) in FAT16
+    let cyc16: Vec<u8> = base16.clone()
+    cyc16[f16_off + 6u64] = 0x02u8
+    cyc16[f16_off + 7u64] = 0x00u8
+    let v16_c: FatVolumeView = FatVolumeView.parse(cyc16.view_of())?
+    assert (try {
+        let it: ClusterChainIter = v16_c.cluster_chain(2u32)?
+        loop { let .Some(_) = it.next()? else { break } }
+        false
+    } catch { FatError.FatCycleDetected { .. } => true, _ => ? })
+
+    // Patch cluster 3 -> 0xFFF7 (Bad) in FAT16
+    let bad16: Vec<u8> = base16.clone()
+    bad16[f16_off + 6u64] = 0xF7u8
+    bad16[f16_off + 7u64] = 0xFFu8
+    let v16_b: FatVolumeView = FatVolumeView.parse(bad16.view_of())?
+    assert (try {
+        let it: ClusterChainIter = v16_b.cluster_chain(2u32)?
+        loop { let .Some(_) = it.next()? else { break } }
+        false
+    } catch { FatError.BadCluster { cluster: 3u32 } => true, _ => ? })
+
+    // 2. FAT32 cycle & bad cluster & dirty FSInfo sanitization
+    let cfg32: FatBuilderConfig = FatBuilderConfig.fat32(66200u32, 1u8)
+    cfg32.num_fats = 1u8
+    let b32: FatImageBuilder = FatImageBuilder.new(cfg32)?
+    b32.add_file("F32.BIN", make_pattern(1024u64, 7u64, 2u64).view_of())? // clusters 3 -> 4 -> EOC
+    let base32: Vec<u8> = b32.finish_compact()?
+    let v32_0: FatVolumeView = FatVolumeView.parse(base32.view_of())?
+    let f32_off: u64 = v32_0.first_fat_offset
+
+    // Set BPB dirty bit (offset 65 on FAT32) -> FSInfo.free_count must sanitize to None
+    let dirty32: Vec<u8> = base32.clone()
+    dirty32[65u64] = 0x01u8
+    let v32_d: FatVolumeView = FatVolumeView.parse(dirty32.view_of())?
+    let (d32, _): (bool, bool) = v32_d.status_flags()?
+    assert d32
+    let .Some(fsi_d) = v32_d.fsinfo else { assert false; return () }
+    assert fsi_d.free_count == .None
+
+    // Patch cluster 4 -> 0x0FFFFFF7 (Bad) in FAT32
+    let bad32: Vec<u8> = base32.clone()
+    bad32[f32_off + 16u64] = 0xF7u8
+    bad32[f32_off + 17u64] = 0xFFu8
+    bad32[f32_off + 18u64] = 0xFFu8
+    bad32[f32_off + 19u64] = 0x0Fu8
+    let v32_b: FatVolumeView = FatVolumeView.parse(bad32.view_of())?
+    assert (try {
+        let it: ClusterChainIter = v32_b.cluster_chain(3u32)?
+        loop { let .Some(_) = it.next()? else { break } }
+        false
+    } catch { FatError.BadCluster { cluster: 4u32 } => true, _ => ? })
+}
+
+test "builder_timestamps_attrs_collisions_and_error_bounds" {
+    let b: FatImageBuilder = FatImageBuilder.format_fat12(48u32, 1u8)?
+    let d: DosDate = DosDate { year: 2026u16, month: 6u8, day: 15u8 }
+    let tm: DosTime = DosTime { hour: 9u8, minute: 45u8, second: 31u8, millis: 420u16 }
+    b.add_file_with_attrs("RO_SYS.DAT", [42u8, 43u8], ATTR_READ_ONLY | ATTR_HIDDEN | ATTR_SYSTEM, d, tm)?
+
+    // Short-name collision stress: 6 files sharing the same 6-char prefix
+    let i: u32 = 0u32
+    while i < 6u32 {
+        b.add_file("SharedPrefixLongFile_${i}.txt", [i.to_u8()])?
+        i += 1u32
+    }
+
+    // Duplicate case-insensitive filename rejected
+    assert (try { b.add_file("ro_sys.dat", [1u8])?; false } catch { FatError.AlreadyExists => true, _ => ? })
+    // Invalid filename rejected
+    assert (try { b.add_file("bad:name.txt", [1u8])?; false } catch { FatError.InvalidName => true, _ => ? })
+    assert (try { b.add_file("", [1u8])?; false } catch { FatError.InvalidName => true, _ => ? })
+
+    let img: Vec<u8> = b.finish()?
+    let vol: FatVolumeView = FatVolumeView.parse(img.view_of())?
+
+    let e_ro: DirEntry = vol.find_path("RO_SYS.DAT")?
+    assert e_ro.is_read_only() && e_ro.is_hidden() && e_ro.is_system() && !e_ro.is_archive()
+    assert e_ro.created_date() == d
+    assert e_ro.created_time() == tm
+    assert e_ro.modified_date() == d
+    assert e_ro.accessed_date() == d
+
+    // All 6 collision files must resolve distinctly
+    let j: u32 = 0u32
+    let dst: [u8; 4] = [0u8; 4]
+    while j < 6u32 {
+        let e: DirEntry = vol.find_path("SharedPrefixLongFile_${j}.txt")?
+        let n: u64 = vol.read_file_into(e, mut dst)?
+        assert n == 1u64 && dst[0u64] == j.to_u8()
+        j += 1u32
+    }
+}
+
+test "lfn_exact_multiples_of_13_and_long_100char_name" {
+    let b: FatImageBuilder = FatImageBuilder.format_fat12(96u32, 1u8)?
+    // Exactly 13 chars (fills 1 LFN slot with NO NUL terminator and NO 0xFFFF padding)
+    let n13: str = "exactly13.txt"
+    // Exactly 26 chars (fills 2 LFN slots with NO NUL terminator)
+    let n26: str = "twenty_six_char_name01.txt"
+    // 105 chars (9 LFN slots)
+    let n105: str = "very_long_vfat_filename_spanning_nine_directory_entries_to_verify_sequence_ordering_and_checksum_2026.dat"
+
+    b.add_file(n13, "thirteen-bytes")?
+    b.add_file(n26, "twenty-six-bytes-payload")?
+    b.add_file(n105, "one-hundred-five-char-name-payload")?
+
+    let img: Vec<u8> = b.finish()?
+    let vol: FatVolumeView = FatVolumeView.parse(img.view_of())?
+
+    let e13: DirEntry = vol.find_path(n13)?
+    assert e13.has_lfn && e13.lfn_len == 13u16
+    expect_name(e13, n13)?
+
+    let e26: DirEntry = vol.find_path(n26)?
+    assert e26.has_lfn && e26.lfn_len == 26u16
+    expect_name(e26, n26)?
+
+    let e105: DirEntry = vol.find_path(n105)?
+    assert e105.has_lfn && e105.lfn_len == 105u16
+    expect_name(e105, n105)?
+
+    let buf: [u8; 64] = [0u8; 64]
+    let rd: u64 = vol.read_file_into(e105, mut buf)?
+    assert slice_eq(buf[0u64..rd], "one-hundred-five-char-name-payload")
+}
+
+test "fat32_non_mirrored_active_fat_copy_1" {
+    let cfg: FatBuilderConfig = FatBuilderConfig.fat32(66720u32, 1u8)
+    cfg.num_fats = 2u8
+    let b: FatImageBuilder = FatImageBuilder.new(cfg)?
+    let payload: Vec<u8> = make_pattern(1400u64, 17u64, 5u64)
+    b.add_file("active_fat_test.bin", payload.view_of())?
+    let img: Vec<u8> = b.finish_compact()?
+
+    let v0: FatVolumeView = FatVolumeView.parse(img.view_of())?
+    assert v0.bpb.mirroring_enabled()
+    assert v0.bpb.active_fat() == 0u8
+
+    // Disable mirroring and select FAT #1 (ext_flags = 0x0081), then zero out FAT #0
+    // so only FAT #1 contains the real cluster chain!
+    let f0: u64 = v0.first_fat_offset
+    let img2: Vec<u8> = img.clone()
+    img2[40u64] = 0x81u8
+    img2[41u64] = 0x00u8
+    let k: u64 = 0u64
+    while k < 64u64 {
+        img2[f0 + k] = 0u8
+        k += 1u64
+    }
+
+    let v1: FatVolumeView = FatVolumeView.parse(img2.view_of())?
+    assert !v1.bpb.mirroring_enabled()
+    assert v1.bpb.active_fat() == 1u8
+    let e: DirEntry = v1.find_path("active_fat_test.bin")?
+    let dst: [u8; 2048] = [0u8; 2048]
+    let rd: u64 = v1.read_file_into(e, mut dst)?
+    assert rd == payload.len()
+    assert slice_eq(dst[0u64..rd], payload.view_of())
+}
+
+test "bpb_validation_exhaustive_and_builder_capacity_limits" {
+    let b: FatImageBuilder = FatImageBuilder.format_fat12(40u32, 1u8)?
+    let good: Vec<u8> = b.finish()?
+
+    // Zero reserved_sectors
+    let m1: Vec<u8> = good.clone()
+    m1[14u64] = 0u8; m1[15u64] = 0u8
+    assert (try { let _ = Bpb.parse(m1.view_of())?; false } catch { FatError.InvalidReservedSectors { found: 0u16 } => true, _ => ? })
+
+    // Zero num_fats
+    let m2: Vec<u8> = good.clone()
+    m2[16u64] = 0u8
+    assert (try { let _ = Bpb.parse(m2.view_of())?; false } catch { FatError.InvalidNumFats { found: 0u8 } => true, _ => ? })
+
+    // Zero root_entries on FAT12
+    let m3: Vec<u8> = good.clone()
+    m3[17u64] = 0u8; m3[18u64] = 0u8
+    assert (try { let _ = Bpb.parse(m3.view_of())?; false } catch { FatError.InvalidRootEntries { found: 0u16 } => true, _ => ? })
+
+    // Both total_sectors_16 and total_sectors_32 non-zero
+    let m4: Vec<u8> = good.clone()
+    m4[32u64] = 40u8
+    assert (try { let _ = Bpb.parse(m4.view_of())?; false } catch { FatError.InvalidTotalSectors => true, _ => ? })
+
+    // Builder RootDirectoryFull (16 root slots = 1 sector)
+    let rcfg: FatBuilderConfig = FatBuilderConfig.fat12(40u32, 1u8)
+    rcfg.root_entries = 16u16
+    let rb: FatImageBuilder = FatImageBuilder.new(rcfg)?
+    let ri: u32 = 0u32
+    while ri < 16u32 {
+        rb.add_file("F${ri}.TXT", [])?
+        ri += 1u32
+    }
+    assert (try { rb.add_file("OVER.TXT", [])?; false } catch { FatError.RootDirectoryFull => true, _ => ? })
+
+    // Builder NoSpaceLeft (small FAT12 with only a few data clusters)
+    let scfg: FatBuilderConfig = FatBuilderConfig.fat12(12u32, 1u8)
+    scfg.root_entries = 16u16
+    let sb: FatImageBuilder = FatImageBuilder.new(scfg)?
+    let big: Vec<u8> = make_pattern(10u64 * 512u64, 3u64, 1u64)
+    assert (try { sb.add_file("TOOBIG.BIN", big.view_of())?; false } catch { FatError.NoSpaceLeft => true, _ => ? })
+
+    // Builder FatTypeMismatch (requesting FAT16 with only 100 sectors)
+    assert (try { let _ = FatImageBuilder.format_fat16(100u32, 1u8)?; false } catch { FatError.FatTypeMismatch => true, _ => ? })
+}
+

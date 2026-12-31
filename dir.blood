@@ -1,0 +1,925 @@
+/// Zero-allocation FAT 8.3 & VFAT Long File Name (LFN) directory entries, DOS timestamps,
+/// rotated 8-bit LFN checksum validation, UTF-16LE -> UTF-8 decoding into caller buffers,
+/// `DirEntryIter` (fixed FAT12/16 root & cluster-chain directories), case-insensitive
+/// `find_path`, and zero-alloc file reads (`read_file_into`, `file_chunks`).
+namespace fatfs_image
+
+// ---------------------------------------------------------------------------
+// Directory Entry Attribute Flags & Sentinels
+// ---------------------------------------------------------------------------
+
+pub const ATTR_READ_ONLY: u8 = 0x01u8
+pub const ATTR_HIDDEN: u8 = 0x02u8
+pub const ATTR_SYSTEM: u8 = 0x04u8
+pub const ATTR_VOLUME_ID: u8 = 0x08u8
+pub const ATTR_DIRECTORY: u8 = 0x10u8
+pub const ATTR_ARCHIVE: u8 = 0x20u8
+/// VFAT Long File Name attribute combination (`READ_ONLY | HIDDEN | SYSTEM | VOLUME_ID = 0x0F`).
+pub const ATTR_LFN: u8 = 0x0Fu8
+
+/// First-byte sentinel for a deleted directory entry.
+pub const DIR_ENTRY_DELETED: u8 = 0xE5u8
+/// First-byte escape representing literal `0xE5` in a short name.
+pub const DIR_ENTRY_KANJI_E5: u8 = 0x05u8
+/// Sequence order flag marking the last (physically first on disk) LFN entry.
+pub const LFN_LAST_ENTRY_FLAG: u8 = 0x40u8
+/// Maximum UTF-16 code units stored in a single 32-byte VFAT LFN entry.
+pub const LFN_CHARS_PER_ENTRY: u64 = 13u64
+/// Maximum number of VFAT LFN entries per filename (`20 * 13 = 260 >= 255`).
+pub const LFN_MAX_ENTRIES: u8 = 20u8
+/// Maximum UTF-16 code units held in `DirEntry.lfn_utf16`.
+pub const LFN_MAX_UTF16_LEN: u64 = 260u64
+
+/// NT case flags stored in `DIR_NTRes` (byte 12 of an SFN entry).
+pub const NT_LOWERCASE_BASE: u8 = 0x08u8
+pub const NT_LOWERCASE_EXT: u8 = 0x10u8
+
+// ---------------------------------------------------------------------------
+// DOS Date & Time
+// ---------------------------------------------------------------------------
+
+/// DOS packed calendar date (`year: 1980..=2107`, `month: 1..=12`, `day: 1..=31`).
+@derive(Copy, Eq, Show)
+pub struct DosDate {
+    pub year: u16
+    pub month: u8
+    pub day: u8
+}
+
+@inline(always)
+pub fn DosDate.decode(raw: u16) -> DosDate {
+    DosDate {
+        year: (raw >> 9u16) + 1980u16,
+        month: ((raw >> 5u16) & 0x0Fu16).to_u8(),
+        day: (raw & 0x1Fu16).to_u8(),
+    }
+}
+
+@inline(always)
+pub fn DosDate.encode(d: DosDate) -> u16 {
+    let y: u16 = if d.year >= 1980u16 { d.year - 1980u16 } else { 0u16 }
+    ((y & 0x7Fu16) << 9u16) | ((d.month.to_u16() & 0x0Fu16) << 5u16) | (d.day.to_u16() & 0x1Fu16)
+}
+
+/// DOS packed time with 10ms (`tenths`) creation sub-second precision.
+@derive(Copy, Eq, Show)
+pub struct DosTime {
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    pub millis: u16
+}
+
+@inline(always)
+pub fn DosTime.decode(raw_time: u16, tenths: u8) -> DosTime {
+    let hour: u8 = (raw_time >> 11u16).to_u8()
+    let minute: u8 = ((raw_time >> 5u16) & 0x3Fu16).to_u8()
+    let sec_base: u8 = ((raw_time & 0x1Fu16) * 2u16).to_u8()
+    let extra_sec: u8 = tenths / 100u8
+    let millis: u16 = ((tenths % 100u8).to_u16()) * 10u16
+    DosTime {
+        hour,
+        minute,
+        second: sec_base + extra_sec,
+        millis,
+    }
+}
+
+@inline(always)
+pub fn DosTime.encode(t: DosTime) -> (u16, u8) {
+    let raw_time: u16 = ((t.hour.to_u16() & 0x1Fu16) << 11u16)
+        | ((t.minute.to_u16() & 0x3Fu16) << 5u16)
+        | ((t.second.to_u16() / 2u16) & 0x1Fu16)
+    let tenths: u8 = ((t.millis / 10u16) % 100u16).to_u8() + (t.second % 2u8) * 100u8
+    (raw_time, tenths)
+}
+
+// ---------------------------------------------------------------------------
+// VFAT LFN Checksum & UTF-16 <-> UTF-8 Zero-Alloc Helpers
+// ---------------------------------------------------------------------------
+
+/// Compute the Microsoft VFAT rotated 8-bit checksum over an 11-byte 8.3 short name.
+///
+/// Exact FATGen103 formula: `sum = ((sum & 1) << 7) + (sum >> 1) + short_name[i]` (mod 256).
+@inline(always)
+@overflow(wrap)
+pub fn lfn_checksum(short_name: [u8; 11]) -> u8 {
+    let sum: u8 = 0u8
+    let i: u64 = 0u64
+    while i < 11u64 {
+        sum = ((sum & 1u8) << 7u8) + (sum >> 1u8) + short_name[i]
+        i += 1u64
+    }
+    sum
+}
+
+/// Push a single Unicode scalar value `cp` as UTF-8 into `dst[out_pos..]`, returning new `out_pos`.
+@inline(always)
+priv fn write_utf8_codepoint(mut dst: [u8], out_pos: u64, cp: u32) -> u64 fails { FatError } {
+    let cap: u64 = dst.len()
+    if cp < 0x80u32 {
+        if cap - out_pos < 1u64 {
+            fail .BufferTooSmall { needed: out_pos + 1u64, available: cap }
+        }
+        dst[out_pos] = cp.to_u8()
+        out_pos + 1u64
+    } else if cp < 0x800u32 {
+        if cap - out_pos < 2u64 {
+            fail .BufferTooSmall { needed: out_pos + 2u64, available: cap }
+        }
+        dst[out_pos] = (0xC0u32 | (cp >> 6u32)).to_u8()
+        dst[out_pos + 1u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        out_pos + 2u64
+    } else if cp < 0x1_0000u32 {
+        if cap - out_pos < 3u64 {
+            fail .BufferTooSmall { needed: out_pos + 3u64, available: cap }
+        }
+        dst[out_pos] = (0xE0u32 | (cp >> 12u32)).to_u8()
+        dst[out_pos + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        dst[out_pos + 2u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        out_pos + 3u64
+    } else {
+        if cap - out_pos < 4u64 {
+            fail .BufferTooSmall { needed: out_pos + 4u64, available: cap }
+        }
+        dst[out_pos] = (0xF0u32 | ((cp >> 18u32) & 0x07u32)).to_u8()
+        dst[out_pos + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+        dst[out_pos + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        dst[out_pos + 3u64] = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        out_pos + 4u64
+    }
+}
+
+/// Lossy UTF-16 code-unit slice to UTF-8 conversion into caller buffer `dst` (zero allocations).
+///
+/// Matches Rust `String::from_utf16_lossy`: valid surrogate pairs produce 4-byte UTF-8, and
+/// unpaired high/low surrogates emit U+FFFD (`\xEF\xBF\xBD`).
+pub fn utf16_units_to_utf8_into(units: [u16], mut dst: [u8]) -> u64 fails { FatError } {
+    let i: u64 = 0u64
+    let n: u64 = units.len()
+    let out_pos: u64 = 0u64
+    while i < n {
+        let u: u16 = units[i]
+        i += 1u64
+        if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i < n {
+                let lo: u16 = units[i]
+                if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                    i += 1u64
+                    let cp: u32 = 0x1_0000u32
+                        + (((u - 0xD800u16).to_u32() << 10u32) | (lo - 0xDC00u16).to_u32())
+                    out_pos = write_utf8_codepoint(mut dst, out_pos, cp)?
+                    continue
+                }
+            }
+            out_pos = write_utf8_codepoint(mut dst, out_pos, 0xFFFDu32)?
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            out_pos = write_utf8_codepoint(mut dst, out_pos, 0xFFFDu32)?
+        } else {
+            out_pos = write_utf8_codepoint(mut dst, out_pos, u.to_u32())?
+        }
+    }
+    out_pos
+}
+
+/// Uppercase a Unicode codepoint for case-insensitive FAT filename matching (ASCII, Latin-1,
+/// Latin Extended-A, Greek, Cyrillic, Armenian, Fullwidth — zero allocations).
+@inline(always)
+priv fn unicode_upper_cp(cp: u32) -> u32 {
+    if cp < 0x80u32 {
+        if cp >= 97u32 && cp <= 122u32 { return cp - 32u32 }
+        return cp
+    }
+    if cp >= 0x00E0u32 && cp <= 0x00FEu32 {
+        if cp != 0x00F7u32 { return cp - 32u32 }
+        return cp
+    }
+    if cp == 0x00FFu32 { return 0x0178u32 }
+    if cp >= 0x0101u32 && cp <= 0x0137u32 {
+        if (cp & 1u32) == 1u32 { return cp - 1u32 }
+        return cp
+    }
+    if cp >= 0x013Au32 && cp <= 0x0148u32 {
+        if (cp & 1u32) == 0u32 { return cp - 1u32 }
+        return cp
+    }
+    if cp >= 0x014Bu32 && cp <= 0x0177u32 {
+        if (cp & 1u32) == 1u32 { return cp - 1u32 }
+        return cp
+    }
+    if cp >= 0x017Au32 && cp <= 0x017Eu32 {
+        if (cp & 1u32) == 0u32 { return cp - 1u32 }
+        return cp
+    }
+    if cp >= 0x03B1u32 && cp <= 0x03CBu32 {
+        if cp == 0x03C2u32 { return 0x03A3u32 }
+        return cp - 32u32
+    }
+    if cp == 0x03ACu32 { return 0x0386u32 }
+    if cp >= 0x03ADu32 && cp <= 0x03AFu32 { return cp - 37u32 }
+    if cp == 0x03CCu32 { return 0x038Cu32 }
+    if cp >= 0x03CDu32 && cp <= 0x03CEu32 { return cp - 63u32 }
+    if cp >= 0x0430u32 && cp <= 0x044Fu32 { return cp - 32u32 }
+    if cp >= 0x0450u32 && cp <= 0x045Fu32 { return cp - 80u32 }
+    if cp >= 0xFF41u32 && cp <= 0xFF5Au32 { return cp - 32u32 }
+    cp
+}
+
+/// Decode next UTF-8 codepoint from `s[pos..]`, returning `(cp, next_pos)`.
+@inline(always)
+priv fn next_utf8_cp(s: [u8], pos: u64) -> (u32, u64) {
+    let n: u64 = s.len()
+    let b0: u8 = s[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), pos + 1u64)
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 2u64 <= n {
+        let b1: u8 = s[pos + 1u64]
+        if (b1 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            if cp >= 0x80u32 {
+                return (cp, pos + 2u64)
+            }
+        }
+    } else if (b0 & 0xF0u8) == 0xE0u8 && pos + 3u64 <= n {
+        let b1: u8 = s[pos + 1u64]
+        let b2: u8 = s[pos + 2u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                | (b2 & 0x3Fu8).to_u32()
+            if cp >= 0x800u32 {
+                return (cp, pos + 3u64)
+            }
+        }
+    } else if (b0 & 0xF8u8) == 0xF0u8 && pos + 4u64 <= n {
+        let b1: u8 = s[pos + 1u64]
+        let b2: u8 = s[pos + 2u64]
+        let b3: u8 = s[pos + 3u64]
+        if (b1 & 0xC0u8) == 0x80u8 && (b2 & 0xC0u8) == 0x80u8 && (b3 & 0xC0u8) == 0x80u8 {
+            let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            if cp >= 0x1_0000u32 && cp <= 0x10_FFFFu32 {
+                return (cp, pos + 4u64)
+            }
+        }
+    }
+    (0xFFFDu32, pos + 1u64)
+}
+
+/// Zero-allocation case-insensitive UTF-8 byte-slice equality.
+pub fn utf8_eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    let pa: u64 = 0u64
+    let pb: u64 = 0u64
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    while pa < na && pb < nb {
+        let (ca, npa): (u32, u64) = next_utf8_cp(a, pa)
+        let (cb, npb): (u32, u64) = next_utf8_cp(b, pb)
+        if unicode_upper_cp(ca) != unicode_upper_cp(cb) {
+            return false
+        }
+        pa = npa
+        pb = npb
+    }
+    pa == na && pb == nb
+}
+
+// ---------------------------------------------------------------------------
+// DirEntry — Decoded 8.3 + VFAT LFN Directory Entry
+// ---------------------------------------------------------------------------
+
+/// Self-contained, `@derive(Copy)` FAT directory entry combining the 32-byte SFN record
+/// with its validated VFAT Long File Name (if present).
+@derive(Copy, Eq)
+pub struct DirEntry {
+    pub raw_short_name: [u8; 11]
+    pub attrs: u8
+    pub nt_reserved: u8
+    pub create_time_tenths: u8
+    pub create_time_raw: u16
+    pub create_date_raw: u16
+    pub access_date_raw: u16
+    pub modify_time_raw: u16
+    pub modify_date_raw: u16
+    pub first_cluster: u32
+    pub file_size: u32
+    pub has_lfn: bool
+    pub lfn_len: u16
+    pub lfn_utf16: [u16; 260]
+}
+
+@inline(always)
+pub fn DirEntry.is_dir(e: DirEntry) -> bool {
+    (e.attrs & ATTR_DIRECTORY) != 0u8
+}
+
+@inline(always)
+pub fn DirEntry.is_file(e: DirEntry) -> bool {
+    (e.attrs & ATTR_DIRECTORY) == 0u8 && (e.attrs & ATTR_VOLUME_ID) == 0u8
+}
+
+@inline(always)
+pub fn DirEntry.is_read_only(e: DirEntry) -> bool {
+    (e.attrs & ATTR_READ_ONLY) != 0u8
+}
+
+@inline(always)
+pub fn DirEntry.is_hidden(e: DirEntry) -> bool {
+    (e.attrs & ATTR_HIDDEN) != 0u8
+}
+
+@inline(always)
+pub fn DirEntry.is_system(e: DirEntry) -> bool {
+    (e.attrs & ATTR_SYSTEM) != 0u8
+}
+
+@inline(always)
+pub fn DirEntry.is_volume_id(e: DirEntry) -> bool {
+    (e.attrs & ATTR_VOLUME_ID) != 0u8
+}
+
+@inline(always)
+pub fn DirEntry.is_archive(e: DirEntry) -> bool {
+    (e.attrs & ATTR_ARCHIVE) != 0u8
+}
+
+/// True if this entry is the special `.` self-directory entry.
+@inline(always)
+pub fn DirEntry.is_dot(e: DirEntry) -> bool {
+    if !e.is_dir() || e.raw_short_name[0u64] != 46u8 {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < 11u64 {
+        if e.raw_short_name[i] != 32u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// True if this entry is the special `..` parent-directory entry.
+@inline(always)
+pub fn DirEntry.is_dotdot(e: DirEntry) -> bool {
+    if !e.is_dir() || e.raw_short_name[0u64] != 46u8 || e.raw_short_name[1u64] != 46u8 {
+        return false
+    }
+    let i: u64 = 2u64
+    while i < 11u64 {
+        if e.raw_short_name[i] != 32u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@inline(always)
+pub fn DirEntry.created_date(e: DirEntry) -> DosDate {
+    DosDate.decode(e.create_date_raw)
+}
+
+@inline(always)
+pub fn DirEntry.created_time(e: DirEntry) -> DosTime {
+    DosTime.decode(e.create_time_raw, e.create_time_tenths)
+}
+
+@inline(always)
+pub fn DirEntry.accessed_date(e: DirEntry) -> DosDate {
+    DosDate.decode(e.access_date_raw)
+}
+
+@inline(always)
+pub fn DirEntry.modified_date(e: DirEntry) -> DosDate {
+    DosDate.decode(e.modify_date_raw)
+}
+
+@inline(always)
+pub fn DirEntry.modified_time(e: DirEntry) -> DosTime {
+    DosTime.decode(e.modify_time_raw, 0u8)
+}
+
+/// Internal formatter for 8.3 short names (optionally applying NT lowercase flags), encoding
+/// OEM bytes `<= 0x7F` directly and bytes `> 0x7F` as UTF-8 U+FFFD (matching `fatfs 0.3.6`).
+priv fn format_short_name_utf8_into(
+    raw: [u8; 11],
+    lower_base: bool,
+    lower_ext: bool,
+    mut dst: [u8],
+) -> u64 fails { FatError } {
+    let base_len: u64 = 8u64
+    while base_len > 0u64 && raw[base_len - 1u64] == 32u8 {
+        base_len -= 1u64
+    }
+    let ext_len: u64 = 3u64
+    while ext_len > 0u64 && raw[8u64 + ext_len - 1u64] == 32u8 {
+        ext_len -= 1u64
+    }
+
+    let out_pos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < base_len {
+        let b: u8 = raw[i]
+        if i == 0u64 && b == DIR_ENTRY_KANJI_E5 {
+            b = DIR_ENTRY_DELETED
+        }
+        if lower_base {
+            b = ascii_lower(b)
+        }
+        let cp: u32 = if b <= 0x7Fu8 { b.to_u32() } else { 0xFFFDu32 }
+        out_pos = write_utf8_codepoint(mut dst, out_pos, cp)?
+        i += 1u64
+    }
+    if ext_len > 0u64 {
+        out_pos = write_utf8_codepoint(mut dst, out_pos, 46u32)?
+        let j: u64 = 0u64
+        while j < ext_len {
+            let b: u8 = raw[8u64 + j]
+            if lower_ext {
+                b = ascii_lower(b)
+            }
+            let cp: u32 = if b <= 0x7Fu8 { b.to_u32() } else { 0xFFFDu32 }
+            out_pos = write_utf8_codepoint(mut dst, out_pos, cp)?
+            j += 1u64
+        }
+    }
+    out_pos
+}
+
+/// Write the raw uppercase 8.3 short name (as UTF-8, OEM `> 0x7F` -> U+FFFD) into `dst` (zero allocs).
+pub fn DirEntry.short_name_utf8_into(e: DirEntry, mut dst: [u8]) -> u64 fails { FatError } {
+    format_short_name_utf8_into(e.raw_short_name, false, false, mut dst)?
+}
+
+/// Write the display filename into caller-supplied buffer `dst` with **0 heap allocations**.
+///
+/// Uses the validated VFAT Long File Name when present; otherwise falls back to the 8.3 short
+/// name honoring Windows NT `DIR_NTRes` lowercase flags (`0x08` base, `0x10` ext) — matching
+/// `fatfs 0.3.6`'s `DirEntry::file_name()` bit-for-bit.
+///
+/// A `dst` buffer of `768` bytes is guaranteed large enough for any valid 255-char FAT LFN.
+pub fn DirEntry.name_utf8_into(e: DirEntry, mut dst: [u8]) -> u64 fails { FatError } {
+    if e.has_lfn && e.lfn_len > 0u16 {
+        utf16_units_to_utf8_into(e.lfn_utf16[0u64..e.lfn_len.to_u64()], mut dst)?
+    } else {
+        let lb: bool = (e.nt_reserved & NT_LOWERCASE_BASE) != 0u8
+        let le: bool = (e.nt_reserved & NT_LOWERCASE_EXT) != 0u8
+        format_short_name_utf8_into(e.raw_short_name, lb, le, mut dst)?
+    }
+}
+
+/// Compare a decoded UTF-16 slice directly against UTF-8 bytes case-insensitively (zero buffers).
+priv fn utf16_eq_utf8_ignore_case(units: [u16], query: [u8]) -> bool {
+    let iu: u64 = 0u64
+    let nu: u64 = units.len()
+    let iq: u64 = 0u64
+    let nq: u64 = query.len()
+    while iu < nu && iq < nq {
+        let u: u16 = units[iu]
+        iu += 1u64
+        let cu: u32 = if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if iu < nu && units[iu] >= 0xDC00u16 && units[iu] <= 0xDFFFu16 {
+                let lo: u16 = units[iu]
+                iu += 1u64
+                0x1_0000u32 + (((u - 0xD800u16).to_u32() << 10u32) | (lo - 0xDC00u16).to_u32())
+            } else {
+                0xFFFDu32
+            }
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            0xFFFDu32
+        } else {
+            u.to_u32()
+        }
+        let (cq, niq): (u32, u64) = next_utf8_cp(query, iq)
+        iq = niq
+        if unicode_upper_cp(cu) != unicode_upper_cp(cq) {
+            return false
+        }
+    }
+    iu == nu && iq == nq
+}
+
+/// Compare an 11-byte 8.3 short name directly against UTF-8 bytes case-insensitively (zero buffers).
+priv fn short_name_eq_utf8_ignore_case(raw: [u8; 11], query: [u8]) -> bool {
+    let base_len: u64 = 8u64
+    while base_len > 0u64 && raw[base_len - 1u64] == 32u8 {
+        base_len -= 1u64
+    }
+    let ext_len: u64 = 3u64
+    while ext_len > 0u64 && raw[8u64 + ext_len - 1u64] == 32u8 {
+        ext_len -= 1u64
+    }
+    let iq: u64 = 0u64
+    let nq: u64 = query.len()
+
+    let i: u64 = 0u64
+    while i < base_len {
+        if iq >= nq { return false }
+        let b: u8 = raw[i]
+        if i == 0u64 && b == DIR_ENTRY_KANJI_E5 { b = DIR_ENTRY_DELETED }
+        let cs: u32 = if b <= 0x7Fu8 { b.to_u32() } else { 0xFFFDu32 }
+        let (cq, niq): (u32, u64) = next_utf8_cp(query, iq)
+        iq = niq
+        if unicode_upper_cp(cs) != unicode_upper_cp(cq) { return false }
+        i += 1u64
+    }
+    if ext_len > 0u64 {
+        if iq >= nq { return false }
+        let (cd, niq): (u32, u64) = next_utf8_cp(query, iq)
+        iq = niq
+        if cd != 46u32 { return false }
+        let j: u64 = 0u64
+        while j < ext_len {
+            if iq >= nq { return false }
+            let b: u8 = raw[8u64 + j]
+            let cs: u32 = if b <= 0x7Fu8 { b.to_u32() } else { 0xFFFDu32 }
+            let (cq, niq2): (u32, u64) = next_utf8_cp(query, iq)
+            iq = niq2
+            if unicode_upper_cp(cs) != unicode_upper_cp(cq) { return false }
+            j += 1u64
+        }
+    }
+    iq == nq
+}
+
+/// Case-insensitive match of `query` (UTF-8 bytes) against both this entry's LFN and 8.3 short name
+/// with **0 heap allocations** (matching `fatfs 0.3.6` `DirEntry::eq_name`).
+pub fn DirEntry.eq_name_ignore_case(e: DirEntry, query: [u8]) -> bool {
+    if e.has_lfn && e.lfn_len > 0u16 {
+        if utf16_eq_utf8_ignore_case(e.lfn_utf16[0u64..e.lfn_len.to_u64()], query) {
+            return true
+        }
+    }
+    short_name_eq_utf8_ignore_case(e.raw_short_name, query)
+}
+
+// ---------------------------------------------------------------------------
+// DirEntryIter — Zero-Alloc Directory & VFAT LFN Iterator
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` iterator over directory entries in either:
+/// - the fixed FAT12/FAT16 root directory region, or
+/// - a cluster-chain directory (FAT12/16 subdirectories, FAT32 root and subdirectories).
+@derive(Copy)
+pub struct DirEntryIter {
+    priv vol: FatVolumeView
+    priv is_fixed_root: bool
+    priv fixed_pos: u64
+    priv chain: ClusterChainIter
+    priv has_cluster: bool
+    priv cur_cluster_off: u64
+    priv off_in_cluster: u64
+    priv skip_volume_id: bool
+    priv done: bool
+}
+
+/// Open an iterator over the volume's root directory (skipping `VOLUME_ID` entries, matching `fatfs`).
+pub fn FatVolumeView.root_dir(v: FatVolumeView) -> DirEntryIter from { v } fails { FatError } {
+    v.root_dir_with_options(true)?
+}
+
+/// Open an iterator over the volume's root directory, optionally including `VOLUME_ID` entries.
+pub fn FatVolumeView.root_dir_with_options(
+    v: FatVolumeView,
+    skip_volume_id: bool,
+) -> DirEntryIter from { v } fails { FatError } {
+    match v.fat_type {
+        .Fat12 | .Fat16 => DirEntryIter {
+            vol: v,
+            is_fixed_root: true,
+            fixed_pos: 0u64,
+            chain: empty_cluster_chain(v),
+            has_cluster: false,
+            cur_cluster_off: 0u64,
+            off_in_cluster: 0u64,
+            skip_volume_id,
+            done: false,
+        },
+        .Fat32 => {
+            let chain: ClusterChainIter = v.cluster_chain(v.bpb.root_cluster)?
+            DirEntryIter {
+                vol: v,
+                is_fixed_root: false,
+                fixed_pos: 0u64,
+                chain,
+                has_cluster: false,
+                cur_cluster_off: 0u64,
+                off_in_cluster: 0u64,
+                skip_volume_id,
+                done: false,
+            }
+        },
+    }
+}
+
+/// Open an iterator over a subdirectory represented by `entry` (`entry.is_dir()` must be true).
+///
+/// If `entry.first_cluster == 0`, opens the root directory (standard FAT convention for `..`).
+pub fn FatVolumeView.open_dir(
+    v: FatVolumeView,
+    entry: DirEntry,
+) -> DirEntryIter from { v } fails { FatError } {
+    if !entry.is_dir() {
+        fail .NotADirectory
+    }
+    if entry.first_cluster == 0u32 {
+        return v.root_dir()?
+    }
+    let chain: ClusterChainIter = v.cluster_chain(entry.first_cluster)?
+    DirEntryIter {
+        vol: v,
+        is_fixed_root: false,
+        fixed_pos: 0u64,
+        chain,
+        has_cluster: false,
+        cur_cluster_off: 0u64,
+        off_in_cluster: 0u64,
+        skip_volume_id: true,
+        done: false,
+    }
+}
+
+/// Fetch the next 32-byte raw directory slot offset inside `it.vol.image`, or `.None` at end.
+priv fn dir_iter_next_slot_offset(mut it: DirEntryIter) -> Option<u64> fails { FatError } {
+    if it.done {
+        return .None
+    }
+    if it.is_fixed_root {
+        if it.fixed_pos + DIR_ENTRY_SIZE > it.vol.root_dir_byte_len {
+            it.done = true
+            return .None
+        }
+        let off: u64 = it.vol.root_dir_offset + it.fixed_pos
+        it.fixed_pos += DIR_ENTRY_SIZE
+        return .Some(off)
+    }
+
+    if !it.has_cluster || it.off_in_cluster + DIR_ENTRY_SIZE > it.vol.cluster_size {
+        let .Some(c) = it.chain.next()? else {
+            it.done = true
+            return .None
+        }
+        it.cur_cluster_off = it.vol.cluster_offset(c)?
+        it.has_cluster = true
+        it.off_in_cluster = 0u64
+    }
+    let off: u64 = it.cur_cluster_off + it.off_in_cluster
+    it.off_in_cluster += DIR_ENTRY_SIZE
+    .Some(off)
+}
+
+/// Advance to the next live `DirEntry`, skipping deleted (`0xE5`) and (when configured)
+/// `VOLUME_ID` entries, stopping on `0x00` or end-of-directory, and reconstructing + validating
+/// any preceding VFAT LFN sequence.
+pub fn DirEntryIter.next(mut it: DirEntryIter) -> Option<DirEntry> fails { FatError } {
+    let lfn_buf: [u16; 260] = [0u16; 260]
+    let lfn_active: bool = false
+    let lfn_total_slots: u8 = 0u8
+    let lfn_expected_seq: u8 = 0u8
+    let lfn_csum: u8 = 0u8
+
+    loop {
+        let .Some(off) = dir_iter_next_slot_offset(mut it)? else {
+            return .None
+        }
+        let raw: [u8] = it.vol.image[off..off + DIR_ENTRY_SIZE]
+        let first_byte: u8 = raw[0u64]
+        if first_byte == 0u8 {
+            it.done = true
+            return .None
+        }
+        if first_byte == DIR_ENTRY_DELETED {
+            lfn_active = false
+            lfn_expected_seq = 0u8
+            continue
+        }
+
+        let attrs: u8 = raw[11u64]
+        if (attrs & ATTR_LFN) == ATTR_LFN {
+            let is_last: bool = (first_byte & LFN_LAST_ENTRY_FLAG) != 0u8
+            let seq: u8 = first_byte & 0x1Fu8
+            let csum: u8 = raw[13u64]
+            if seq == 0u8 || seq > LFN_MAX_ENTRIES {
+                lfn_active = false
+                lfn_expected_seq = 0u8
+                continue
+            }
+            if is_last {
+                lfn_active = true
+                lfn_total_slots = seq
+                lfn_expected_seq = seq
+                lfn_csum = csum
+            } else if !lfn_active || lfn_expected_seq <= 1u8 || seq != lfn_expected_seq - 1u8 || csum != lfn_csum {
+                lfn_active = false
+                lfn_expected_seq = 0u8
+                continue
+            } else {
+                lfn_expected_seq = seq
+            }
+
+            let base: u64 = (seq - 1u8).to_u64() * LFN_CHARS_PER_ENTRY
+            lfn_buf[base + 0u64] = std.bytes.load_u16_le(raw, 1u64)
+            lfn_buf[base + 1u64] = std.bytes.load_u16_le(raw, 3u64)
+            lfn_buf[base + 2u64] = std.bytes.load_u16_le(raw, 5u64)
+            lfn_buf[base + 3u64] = std.bytes.load_u16_le(raw, 7u64)
+            lfn_buf[base + 4u64] = std.bytes.load_u16_le(raw, 9u64)
+            lfn_buf[base + 5u64] = std.bytes.load_u16_le(raw, 14u64)
+            lfn_buf[base + 6u64] = std.bytes.load_u16_le(raw, 16u64)
+            lfn_buf[base + 7u64] = std.bytes.load_u16_le(raw, 18u64)
+            lfn_buf[base + 8u64] = std.bytes.load_u16_le(raw, 20u64)
+            lfn_buf[base + 9u64] = std.bytes.load_u16_le(raw, 22u64)
+            lfn_buf[base + 10u64] = std.bytes.load_u16_le(raw, 24u64)
+            lfn_buf[base + 11u64] = std.bytes.load_u16_le(raw, 28u64)
+            lfn_buf[base + 12u64] = std.bytes.load_u16_le(raw, 30u64)
+            continue
+        }
+
+        if it.skip_volume_id && (attrs & ATTR_VOLUME_ID) != 0u8 {
+            lfn_active = false
+            lfn_expected_seq = 0u8
+            continue
+        }
+
+        let raw_short_name: [u8; 11] = [
+            raw[0u64], raw[1u64], raw[2u64], raw[3u64], raw[4u64], raw[5u64],
+            raw[6u64], raw[7u64], raw[8u64], raw[9u64], raw[10u64],
+        ]
+
+        let has_lfn: bool = false
+        let lfn_len: u16 = 0u16
+        if lfn_active && lfn_expected_seq == 1u8 && lfn_checksum(raw_short_name) == lfn_csum {
+            let total_units: u64 = lfn_total_slots.to_u64() * LFN_CHARS_PER_ENTRY
+            while total_units > 0u64 {
+                let u: u16 = lfn_buf[total_units - 1u64]
+                if u == 0xFFFFu16 || u == 0u16 {
+                    total_units -= 1u64
+                } else {
+                    break
+                }
+            }
+            if total_units > 0u64 {
+                has_lfn = true
+                lfn_len = total_units.to_u16()
+            }
+        }
+
+        let cluster_hi: u16 = std.bytes.load_u16_le(raw, 20u64)
+        let cluster_lo: u16 = std.bytes.load_u16_le(raw, 26u64)
+        let first_cluster: u32 = if it.vol.fat_type == .Fat32 {
+            ((cluster_hi.to_u32() << 16u32) | cluster_lo.to_u32()) & 0x0FFF_FFFFu32
+        } else {
+            cluster_lo.to_u32()
+        }
+
+        return .Some(DirEntry {
+            raw_short_name,
+            attrs,
+            nt_reserved: raw[12u64],
+            create_time_tenths: raw[13u64],
+            create_time_raw: std.bytes.load_u16_le(raw, 14u64),
+            create_date_raw: std.bytes.load_u16_le(raw, 16u64),
+            access_date_raw: std.bytes.load_u16_le(raw, 18u64),
+            modify_time_raw: std.bytes.load_u16_le(raw, 22u64),
+            modify_date_raw: std.bytes.load_u16_le(raw, 24u64),
+            first_cluster,
+            file_size: std.bytes.load_u32_le(raw, 28u64),
+            has_lfn,
+            lfn_len,
+            lfn_utf16: lfn_buf,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path Lookup & Zero-Alloc File Reading on FatVolumeView
+// ---------------------------------------------------------------------------
+
+/// Read the root directory `VOLUME_ID` label entry (if present) with zero allocations.
+pub fn FatVolumeView.read_root_volume_label(v: FatVolumeView) -> Option<[u8; 11]> fails { FatError } {
+    let it: DirEntryIter = v.root_dir_with_options(false)?
+    loop {
+        let .Some(e) = it.next()? else { return .None }
+        if e.is_volume_id() {
+            return .Some(e.raw_short_name)
+        }
+    }
+}
+
+/// Find a single case-insensitive path component inside `dir` with **0 heap allocations**.
+pub fn FatVolumeView.find_in_dir(
+    v: FatVolumeView,
+    mut dir: DirEntryIter,
+    component: [u8],
+) -> Option<DirEntry> fails { FatError } {
+    let _ = v
+    loop {
+        let .Some(e) = dir.next()? else { return .None }
+        if e.eq_name_ignore_case(component) {
+            return .Some(e)
+        }
+    }
+}
+
+/// Resolve a slash-separated path such as `"/a/b/c.txt"` or `"docs/Report 2026.txt"`
+/// case-insensitively from the volume root with **0 heap allocations**.
+pub fn FatVolumeView.find_path(v: FatVolumeView, path: str) -> DirEntry fails { FatError } {
+    let pb: [u8] = path
+    let n: u64 = pb.len()
+    let pos: u64 = 0u64
+
+    // Skip leading slashes
+    while pos < n && pb[pos] == 47u8 {
+        pos += 1u64
+    }
+    if pos >= n {
+        fail .NotFound
+    }
+
+    let cur_dir: DirEntryIter = v.root_dir()?
+    loop {
+        let seg_start: u64 = pos
+        while pos < n && pb[pos] != 47u8 {
+            pos += 1u64
+        }
+        let seg: [u8] = pb[seg_start..pos]
+        while pos < n && pb[pos] == 47u8 {
+            pos += 1u64
+        }
+        let is_last: bool = pos >= n
+
+        let .Some(entry) = v.find_in_dir(mut cur_dir, seg)? else {
+            fail .NotFound
+        }
+        if is_last {
+            return entry
+        }
+        if !entry.is_dir() {
+            fail .NotADirectory
+        }
+        cur_dir = v.open_dir(entry)?
+    }
+}
+
+/// Open a zero-copy `FileChunkIter` over a regular file entry.
+pub fn FatVolumeView.file_chunks(
+    v: FatVolumeView,
+    entry: DirEntry,
+) -> FileChunkIter from { v } fails { FatError } {
+    if entry.is_dir() {
+        fail .IsADirectory
+    }
+    let size: u64 = entry.file_size.to_u64()
+    if size == 0u64 {
+        return FileChunkIter {
+            vol: v,
+            chain: empty_cluster_chain(v),
+            has_chain: false,
+            remaining: 0u64,
+            total_expected: 0u64,
+            delivered: 0u64,
+        }
+    }
+    if entry.first_cluster == 0u32 {
+        fail .UnexpectedEndOfChain { expected_bytes: size, actual_bytes: 0u64 }
+    }
+    let chain: ClusterChainIter = v.cluster_chain(entry.first_cluster)?
+    FileChunkIter {
+        vol: v,
+        chain,
+        has_chain: true,
+        remaining: size,
+        total_expected: size,
+        delivered: 0u64,
+    }
+}
+
+/// Read an entire regular file into caller-supplied buffer `dst` with **0 heap allocations**,
+/// returning the exact number of bytes read (`entry.file_size`).
+pub fn FatVolumeView.read_file_into(
+    v: FatVolumeView,
+    entry: DirEntry,
+    mut dst: [u8],
+) -> u64 fails { FatError } {
+    if entry.is_dir() {
+        fail .IsADirectory
+    }
+    let size: u64 = entry.file_size.to_u64()
+    if dst.len() < size {
+        fail .BufferTooSmall { needed: size, available: dst.len() }
+    }
+    if size == 0u64 {
+        return 0u64
+    }
+    let chunks: FileChunkIter = v.file_chunks(entry)?
+    let written: u64 = 0u64
+    loop {
+        let .Some(chunk) = chunks.next()? else { break }
+        copy_into_slice(mut dst, written, chunk)
+        written += chunk.len()
+    }
+    written
+}
