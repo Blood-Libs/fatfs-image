@@ -1,0 +1,26 @@
+# fatfs-image (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Microsoft FAT12/FAT16/FAT32 + VFAT LFN filesystem image codec: BPB/FSInfo, sector-spanning FAT12, UTF-16LE LFN, anti-cycle walks & FatImageBuilder
+
+- Version: v0.1.0
+- Package name: fatfs_image
+- Install: `blood pkg add github:Blood-Libs/fatfs-image@v0.1.0 --name fatfs_image`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/fatfs-image
+- Docs: https://blood-libs.github.io/fatfs-image/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.100 ms vs Rust 0.128 ms (1.28x Rust/Blood)
+- WASM32: Blood 0.107 ms vs Rust 0.159 ms
+- Native ELF: Blood 157.1 KiB vs Rust 321.9 KiB (-51%)
+- Peak RSS: Blood 1880 KiB vs Rust 2204 KiB (-15%)
+
+## Modules (5 source files, 4493 LOC, 14 pub fn)
+- `bpb.blood` (490 LOC, 0 pub fn, 15 pub types)
+- `dir.blood` (925 LOC, 3 pub fn, 19 pub types)
+- `error.blood` (190 LOC, 11 pub fn, 1 pub types)
+- `fat.blood` (362 LOC, 0 pub fn, 4 pub types)
+- `writer.blood` (1376 LOC, 0 pub fn, 2 pub types)
